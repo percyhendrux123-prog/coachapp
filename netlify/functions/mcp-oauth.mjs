@@ -133,7 +133,7 @@ function randToken() {
 }
 
 // AES-GCM with a key derived from `secret`. Used for the token parked beside an auth code
-// (secret = the code, which is never stored) and for the signed-in step of the connect page.
+// (secret = the server key plus the code, which is never stored) and for the signed-in step of the connect page.
 async function sealKey(secret) {
   return crypto.subtle.importKey("raw", await sha256(enc(secret)), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
@@ -150,6 +150,11 @@ export async function unseal(secret, blob) {
   return new TextDecoder().decode(pt);
 }
 const ticketSecret = () => `${SERVICE_KEY}|connect-ticket-v1`;
+// The row holds sha256(code) to be found by, so the key must not be derived from the code alone:
+// sealKey hashes its secret, and the two would be the same bytes. The server's own key goes in too.
+export const parkedTokenSecret = (code) => `${SERVICE_KEY}|parked-token-v1|${code}`;
+// Everything that names the connection being approved. A ticket is good for this one only.
+const requestOf = (form) => JSON.stringify(OAUTH_FIELDS.map((k) => form.get(k) || ""));
 
 // --- Supabase REST (service role) -------------------------------------------
 async function sb(path, opts = {}) {
@@ -231,6 +236,7 @@ function destination(q) {
   return `<p class="muted">You are giving access to <b>${escapeHtml(redirectLabel(q.get("redirect_uri") || ""))}</b>. Only continue if you started this from that app yourself.</p>`;
 }
 function refusedPage(uri) {
+  console.warn("mcp-oauth: refused an address not on the list:", redirectLabel(uri || ""));
   return page("Connect your AI", `<h1>This link can't be used</h1>
 <p class="muted">It would send your access to <b>${escapeHtml(redirectLabel(uri || ""))}</b>, which is not on this app's list of AI apps. Nothing was shared.</p>
 <p class="muted">If someone sent you this link, ignore it. If you started from an AI app you trust, ask whoever runs this coaching app to add its callback address (setting: MCP_REDIRECT_URIS).</p>`);
@@ -336,10 +342,12 @@ async function issueCodeAndRedirect(form, connectorToken) {
   const ins = await sb("oauth_codes", {
     method: "POST", headers: { Prefer: "return=minimal" },
     body: JSON.stringify({
-      code: await sha256hex(code), connector_token: await seal(code, connectorToken), code_challenge, redirect_uri, expires_at,
+      code: await sha256hex(code), connector_token: await seal(parkedTokenSecret(code), connectorToken), code_challenge, redirect_uri, expires_at,
     }),
   });
   if (!ins.ok) return json({ error: "server_error", detail: "could not persist auth code" }, 500);
+  // The row is gone in minutes; this line is the only lasting record of where a code went.
+  console.log("mcp-oauth: connection code issued to", redirectLabel(redirect_uri));
   const sep = redirect_uri.includes("?") ? "&" : "?";
   const loc = `${redirect_uri}${sep}code=${encodeURIComponent(code)}${state ? `&state=${encodeURIComponent(state)}` : ""}`;
   return new Response(null, { status: 302, headers: { Location: loc } });
@@ -349,7 +357,7 @@ function escapeHtml(s) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-export default async (req) => {
+export default async (req, context) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   const url = new URL(req.url);
   // Logical path comes from the _redirects ?fnpath hint (falls back to pathname).
@@ -384,10 +392,10 @@ export default async (req) => {
   if (p === "/oauth/authorize" && req.method === "POST") {
     const form = new URLSearchParams(await req.text());
     const step = form.get("step") || "paste";
+    if (form.get("redirect_uri") && !redirectAllowed(form.get("redirect_uri"), EXTRA_REDIRECTS)) return refusedPage(form.get("redirect_uri"));
     if (!form.get("redirect_uri") || !form.get("code_challenge")) {
       return emailForm(form, "This link is missing information your AI app should have sent. Start the connection again from your AI app's settings.");
     }
-    if (!redirectAllowed(form.get("redirect_uri"), EXTRA_REDIRECTS)) return refusedPage(form.get("redirect_uri"));
     if ((form.get("code_challenge_method") || "S256") !== "S256")
       return emailForm(form, "Your AI app asked for a sign-in method this page does not support (PKCE S256 is required).");
 
@@ -405,7 +413,7 @@ export default async (req) => {
       let t = null;
       try { t = JSON.parse(await unseal(ticketSecret(), form.get("ticket") || "")); } catch { /* handled below */ }
       // The ticket is tied to this exact connection request, so it cannot be moved to another.
-      if (!t || !(t.e > Date.now()) || t.r !== form.get("redirect_uri") || t.c !== form.get("code_challenge"))
+      if (!t || !(t.e > Date.now()) || t.q !== requestOf(form))
         return emailForm(form, "That took too long. Enter your email to get a new code.");
       const accounts = await accountsForUser(t.u);
       const [chosenClient, scope] = String(form.get("choice") || "").split(":");
@@ -430,19 +438,24 @@ export default async (req) => {
       // reason a send failed goes to the log, because it can itself give the answer away.
       const sent = sendOtp(email).then((ok) => { if (!ok) console.warn("mcp-oauth: sign-in code not sent (unknown address, rate limit or mail fault)"); })
         .catch((e) => console.error("mcp-oauth: sign-in code request failed:", e.message));
-      await Promise.all([sent, new Promise((r) => setTimeout(r, SEND_FLOOR_MS))]);
+      const floor = new Promise((r) => setTimeout(r, SEND_FLOOR_MS));
+      // Netlify finishes the send after the answer, so a slow mail server doesn't show either.
+      if (typeof context?.waitUntil === "function") { context.waitUntil(sent); await floor; }
+      else await Promise.all([sent, floor]);
       return codeForm(form, email);
     }
 
     if (step === "verify") {
       const code = otpCodeFrom(form.get("code"));
       if (code.length < 6 || code.length > 10) return codeForm(form, email, "Enter the whole code from your email (6 to 10 digits).");
+      const floor = new Promise((r) => setTimeout(r, SEND_FLOOR_MS));
       const user = await verifyOtp(email, code);
+      if (!user) await floor; // a wrong code takes as long for a stranger's address as for a client's
       if (!user) return codeForm(form, email, "That code didn't work. Codes expire quickly — send a new one if needed.");
       const accounts = await accountsForUser(user.id);
       if (!accounts.length) return emailForm(form, "You are signed in, but no client account is linked to this sign-in. Open the app once with this email first, then come back and connect.");
       const ticket = await seal(ticketSecret(), JSON.stringify({
-        u: user.id, e: Date.now() + TICKET_TTL_MS, r: form.get("redirect_uri"), c: form.get("code_challenge"),
+        u: user.id, e: Date.now() + TICKET_TTL_MS, q: requestOf(form),
       }));
       return choiceForm(form, ticket, accounts);
     }
@@ -490,7 +503,7 @@ export default async (req) => {
     if (!verifier || (await pkceChallenge(verifier)) !== row.code_challenge)
       return json({ error: "invalid_grant", detail: "PKCE verification failed" }, 400);
     let connectorToken;
-    try { connectorToken = await unseal(code, row.connector_token); }
+    try { connectorToken = await unseal(parkedTokenSecret(code), row.connector_token); }
     catch { return json({ error: "invalid_grant", detail: "unknown code" }, 400); }
     // Vend the connector token itself as the access token → Supabase mcp
     // authenticate() consumes it unchanged.

@@ -20,9 +20,14 @@ can manage. This is a volunteer project with no bounty.
   `security_invoker = on` or it ignores those rules. Do not disable it or add broad policies to make
   something work; add a narrow policy or a `security definer` function with an explicit check.
 - Connector tokens for AI assistants are stored as hashes. During sign-in the token waits, for up to
-  five minutes, sealed with the one-time code; only a hash of that code is stored, so the table
-  alone opens nothing. Codes go only to known AI apps and the person's own computer. Give an assistant read scope unless it
+  five minutes, sealed with the server's own key and the one-time code; only a hash of that code is
+  stored, so the table alone opens nothing. Codes go only to known AI apps and the person's own computer. Give an assistant read scope unless it
   needs to write, and revoke tokens you no longer use.
+- An AI connection can add a yes or a medication note to a health screen, never take one away. The
+  connector refuses it, and so does the database for any caller using the service key. Every change
+  to a health answer is kept in `health_answer_changes`, which only that coach can read. A first
+  screen keyed in by an AI (a phone consult) is marked and recorded, but nothing can tell whether
+  the client really said it.
 - `sms-inbound` accepts only requests signed by Twilio and refuses until `TWILIO_AUTH_TOKEN` is set.
 - Run the database tests in `supabase/tests/` against a branch or local database, never one that
   holds real clients.

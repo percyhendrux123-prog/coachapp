@@ -32,7 +32,9 @@ async function linkClient(db: any, challenge: any, run: any, email?: string, ema
     if (byEmail.data) {
       if (byEmail.data.client_user_id || !emailConfirmed)
         throw new Error("client link: this email is already on another client record — the coach needs to link it");
-      const up = await db.from("clients").update(fields).eq("id", byEmail.data.id).is("client_user_id", null).select("id");
+      // The record must still be the one that was read: same workspace, same address, still empty.
+      const up = await db.from("clients").update({ client_user_id: run.participant_user_id })
+        .eq("id", byEmail.data.id).eq("tenant_id", tenantId).eq("email", email).is("client_user_id", null).select("id");
       if (up.error || !up.data?.length) throw new Error("client link: " + (up.error?.message ?? "the record was claimed a moment ago"));
       return byEmail.data.id;
     }

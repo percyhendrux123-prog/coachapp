@@ -7,7 +7,7 @@ Object.assign(process.env, {
   SUPABASE_URL: "https://p.example.invalid", SUPABASE_SERVICE_ROLE_KEY: "service-test", SUPABASE_ANON_KEY: "anon-test",
   OAUTH_SEND_FLOOR_MS: "60", MCP_REDIRECT_URIS: "",
 });
-const { default: handler, unseal } = await import("./functions/mcp-oauth.mjs");
+const { default: handler, unseal, parkedTokenSecret } = await import("./functions/mcp-oauth.mjs");
 
 const CLAUDE = "https://claude.ai/api/mcp/auth_callback";
 const VERIFIER = "v".repeat(50);
@@ -15,7 +15,7 @@ const CHALLENGE = createHash("sha256").update(VERIFIER).digest("base64url");
 const sha = (s) => createHash("sha256").update(s).digest("hex");
 const KNOWN = { id: "user-1", email: "client@example.invalid" };
 
-let db, down;
+let db, down, mailMs = 0;
 function reset() {
   down = null;
   db = {
@@ -29,6 +29,7 @@ globalThis.fetch = async (url, o = {}) => {
   const R = (b, s = 200) => new Response(s === 204 ? null : JSON.stringify(b), { status: s });
   if (u.pathname === "/auth/v1/otp") {
     const { email } = JSON.parse(o.body); db.asked.push(email);
+    if (email === KNOWN.email && mailMs) await new Promise((r) => setTimeout(r, mailMs));
     return email === KNOWN.email ? R({}) : R({ msg: "Signups not allowed for otp" }, 422);
   }
   if (u.pathname === "/auth/v1/verify") {
@@ -90,6 +91,7 @@ test("a known and an unknown email get the same page, in no less than the minimu
   assert.ok(a.ms >= 55 && b.ms >= 55, `${a.ms} ${b.ms}`);
   assert.doesNotMatch(a.html, /Secret Studio|client-1/);
   assert.equal(db.asked.length, 2);
+  const t0 = Date.now(); await step({ step: "verify", email: "stranger@example.invalid", code: "999999" }); assert.ok(Date.now() - t0 >= 55);
   const wrong = async (email) => (await (await step({ step: "verify", email, code: "999999" })).text()).replaceAll(email, "EMAIL");
   assert.equal(await wrong(KNOWN.email), await wrong("stranger@example.invalid"));
 });
@@ -109,7 +111,13 @@ test("the code table holds neither the code nor the token", async () => {
   const { code } = await connect();
   const stored = JSON.stringify(db.oauth_codes);
   assert.ok(!stored.includes(code)); assert.ok(!stored.includes("coach_mcp_"));
-  assert.match(await unseal(code, db.oauth_codes[0].connector_token), /^coach_mcp_/);
+  const row = db.oauth_codes[0];
+  assert.match(await unseal(parkedTokenSecret(code), row.connector_token), /^coach_mcp_/);
+  // Someone who can read the row has the hash. It must not open the token, as text or as a raw key.
+  await assert.rejects(unseal(row.code, row.connector_token));
+  const blob = Buffer.from(row.connector_token, "base64url");
+  const key = await crypto.subtle.importKey("raw", Buffer.from(row.code, "hex"), { name: "AES-GCM" }, false, ["decrypt"]);
+  await assert.rejects(crypto.subtle.decrypt({ name: "AES-GCM", iv: blob.subarray(0, 12) }, key, blob.subarray(12)));
 });
 
 test("a code works once, even for two requests at the same moment", async () => {
@@ -134,7 +142,7 @@ test("the signed-in step cannot be forged, moved to another request, or used for
   reset();
   const ticket = ticketOf(await (await step({ step: "verify", email: KNOWN.email, code: "123456" })).text());
   db.clients.push({ id: "client-2", tenant_id: "t1", client_user_id: "user-2", status: "active" });
-  for (const f of [{ ticket: "AAAA" }, { ticket: "" }, { ticket: ticket.slice(0, -4) + "AAAA" }, { ticket, code_challenge: "other" },
+  for (const f of [{ ticket: "AAAA" }, { ticket: "" }, { ticket: ticket.slice(0, -4) + "AAAA" }, { ticket, code_challenge: "other" }, { ticket, state: "other" }, { ticket, client_id: "other" },
     { ticket, redirect_uri: "http://localhost:1/cb" }, { ticket, choice: "client-2:read" }, { ticket, choice: "client-1:owner" }]) {
     const r = await step({ step: "choose", choice: "client-1:read", ...f });
     assert.equal(r.headers.get("location"), null, JSON.stringify(f));
@@ -148,4 +156,17 @@ test("the page cannot be framed, and only PKCE S256 is taken", async () => {
   assert.equal(r.headers.get("x-frame-options"), "DENY");
   const plain = await step({ step: "verify", email: KNOWN.email, code: "123456", code_challenge_method: "plain" });
   assert.match(await plain.text(), /S256 is required/);
+});
+
+test("a slow mail server does not show who has an account", async () => {
+  reset(); mailMs = 600; const later = [];
+  const ask = async (email) => {
+    const t = Date.now();
+    await handler(new Request("https://app.example.invalid/oauth/authorize", { method: "POST", body: new URLSearchParams({ ...base, step: "send", email }).toString(), headers: { "content-type": "application/x-www-form-urlencoded" } }), { waitUntil: (p) => later.push(p) });
+    return Date.now() - t;
+  };
+  const known = await ask(KNOWN.email), stranger = await ask("stranger@example.invalid");
+  mailMs = 0; await Promise.all(later);
+  assert.ok(known < 400 && stranger >= 55, `${known} ${stranger}`);
+  assert.equal(later.length, 2);
 });

@@ -56,6 +56,7 @@ export function screenAnswers(a: Answers, nowIso: string): Answers {
 export function mergeScreen(previous: Answers | null | undefined, screen: Answers): Answers {
   const base: Answers = { ...(previous ?? {}) };
   if (!("medications" in screen)) delete base.medications;
+  delete base.sent_by; // an AI put the last form in; this one is the client's own
   return { ...base, ...screen };
 }
 

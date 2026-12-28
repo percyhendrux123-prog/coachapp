@@ -63,6 +63,10 @@ Deno.serve(async (req) => {
     });
     // One line per coaching checkout so the outcome is readable in the function logs.
     console.log(JSON.stringify({ webhook: "coaching_checkout", session: session.id, outcome: r.outcome, account: r.account, email_sent: r.email_sent, email_error: r.email_error }));
+    // Stripe is the only thing left to try again when the mail service is briefly down: a bank
+    // payment clears days after the buyer closed /welcome. Setup is idempotent and the mail carries
+    // an idempotency key. A 4xx (bad address, already sent) would fail the same way, so it is not retried.
+    if (/^Resend (429|5\d\d)\b/.test(r.email_error ?? "")) return ack({ received: false, error: "welcome email: " + r.email_error }, 500);
     return ack({ outcome: r.outcome, account: r.account, email_sent: r.email_sent, email_error: r.email_error, detail: r.detail ?? null });
   } catch (e) {
     // 500 so Stripe retries; provision is idempotent, so a retry is safe.

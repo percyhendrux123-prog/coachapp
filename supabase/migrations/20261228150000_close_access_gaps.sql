@@ -41,11 +41,12 @@ end;
 $$;
 
 --    Members only need these columns. Stripe ids, the license session and the invite token
---    were readable by every client of the tenant.
+--    were readable by every client of the tenant. Same list for anon, which row security gives
+--    no rows. A column added later is unreadable from the app until it is granted here.
 revoke select on public.tenants from public, anon, authenticated;
 grant select (id, coach_user_id, slug, plan, status, created_at, updated_at,
               subscription_status, trial_ends_at)
-  on public.tenants to authenticated;
+  on public.tenants to anon, authenticated;
 
 -- 3. clients: same change, from a list of blocked columns to a list of allowed ones. A client
 --    could rewrite their opt-out stamp, their check-in schedule, where they came from and the
@@ -209,6 +210,9 @@ drop trigger if exists trg_file_path on public.checkins;
 create trigger trg_file_path before insert or update of tenant_id, client_id, photo_urls
   on public.checkins for each row execute function public.enforce_file_path();
 
+-- The trigger runs as the person saving the row, so they must be able to call the check.
+grant execute on function public.path_in_folder(text, text) to anon, authenticated, service_role;
+
 -- 6. A client could record someone else (their coach) as the maker of a connector token.
 drop policy if exists ct_client_insert on public.connector_tokens;
 create policy ct_client_insert on public.connector_tokens for insert
@@ -244,3 +248,25 @@ revoke execute on function public.record_consent(public.consent_event_type, publ
 
 revoke execute on function public.enforce_client_in_tenant() from public, anon, authenticated;
 revoke execute on function public.enforce_program_in_tenant() from public, anon, authenticated;
+revoke execute on function public.enforce_file_path() from public, anon, authenticated;
+
+-- 10. A coach could put any login id on one of their client records, so that person's sign-in opened
+--     the coach's workspace. Joining a login to a record is done by the claim and invite functions
+--     (SECURITY DEFINER) and the server, never by a plain write. Taking a login off stays possible.
+create or replace function public.refuse_login_link_from_app()
+returns trigger
+language plpgsql
+set search_path to 'public'
+as $$
+begin
+  if current_user in ('authenticated', 'anon') and new.client_user_id is not null
+     and (tg_op = 'INSERT' or new.client_user_id is distinct from old.client_user_id) then
+    raise exception 'clients: a login is joined to a record by its invite, not from the app' using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+revoke execute on function public.refuse_login_link_from_app() from public, anon, authenticated;
+drop trigger if exists trg_refuse_login_link_from_app on public.clients;
+create trigger trg_refuse_login_link_from_app before insert or update of client_user_id
+  on public.clients for each row execute function public.refuse_login_link_from_app();

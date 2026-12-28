@@ -119,16 +119,17 @@ Deno.serve(async (req) => {
   // Idempotency 1: caller already belongs to a tenant.
   const { data: prof } = await db.from("profiles").select("tenant_id, role").eq("user_id", userId).maybeSingle();
   if (prof) {
-    const { data: t } = await db.from("tenants").select("id, slug, status, license_stripe_ref, subscription_id").eq("id", prof.tenant_id).maybeSingle();
+    const { data: t } = await db.from("tenants").select("id, slug, status, coach_user_id, license_stripe_ref, subscription_id").eq("id", prof.tenant_id).maybeSingle();
 
     // Active (or no fresh session offered): the ordinary idempotent return.
     if (t?.status !== "suspended" || typeof body?.session_id !== "string") {
       return json({ tenant_id: prof.tenant_id, slug: t?.slug ?? null, already_provisioned: true });
     }
 
-    const refuse = (reactivation_error: string) =>
-      json({ tenant_id: prof.tenant_id, slug: t?.slug ?? null, already_provisioned: true, reactivation_error });
-    if (prof.role !== "coach") return refuse("only the coach can reactivate this account");
+    // A refusal is an error status, not a 200: a 200 reads as "your app is live" to the page.
+    const refuse = (reactivation_error: string, code: number) =>
+      json({ error: reactivation_error, reactivation_error, tenant_id: prof.tenant_id, slug: t?.slug ?? null }, code);
+    if (prof.role !== "coach" || t!.coach_user_id !== userId) return refuse("only the coach can reactivate this account", 403);
 
     // Suspended tenant + a session the caller just paid for: a canceled Stripe subscription
     // never reappears in the Billing Portal, so without this branch a coach who cancels and
@@ -136,26 +137,26 @@ Deno.serve(async (req) => {
     // new payment, then reattach and reactivate in place — same tenant, new subscription.
     const v2 = await verifyLicenseSession(body.session_id, userId);
     if (!v2.ok) {
-      return refuse(v2.error);
+      return refuse(v2.error, v2.code);
     }
     const { data: dupe } = await db.from("tenants").select("id").eq("license_stripe_ref", v2.session.id).neq("id", t!.id).maybeSingle();
     if (dupe) {
-      return refuse("this session was already used to provision a different tenant");
+      return refuse("this session was already used to provision a different tenant", 409);
     }
     const custId2 = idOf(v2.session.customer);
     const subId2 = idOf(v2.session.subscription);
     if (v2.session.id === t!.license_stripe_ref || (subId2 && subId2 === t!.subscription_id))
-      return refuse("this payment was already used for this account — start a new subscription to come back");
-    if (!subId2) return refuse("this payment has no subscription attached");
+      return refuse("this payment was already used for this account — start a new subscription to come back", 409);
+    if (!subId2) return refuse("this payment has no subscription attached", 402);
     const check = await subscriptionIsLive(subId2);
-    if (!check.live) return refuse(check.retry ? CANNOT_CHECK : NOT_LIVE);
+    if (!check.live) return refuse(check.retry ? CANNOT_CHECK : NOT_LIVE, check.retry ? 503 : 402);
     const { data: back, error: reErr } = await db.from("tenants").update({
       status: "active", subscription_status: "active",
       stripe_customer_id: custId2, subscription_id: subId2,
       license_stripe_ref: v2.session.id, licensed_at: new Date().toISOString(),
     }).eq("id", t!.id).eq("status", "suspended").select("id");
     if (reErr) return json({ error: reErr.message }, 500);
-    if (!back?.length) return refuse("this account changed while the payment was being checked — reload");
+    if (!back?.length) return refuse("this account changed while the payment was being checked — reload", 409);
     // A new payment starts a new billing history. Left in place, the finished notice clock
     // would treat the next failed payment as already noticed.
     const { error: gErr } = await db.from("tenant_payment_grace").delete().eq("tenant_id", t!.id);

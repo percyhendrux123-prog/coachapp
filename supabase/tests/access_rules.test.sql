@@ -2,12 +2,15 @@
 -- Run on a local or throwaway database with every migration applied, never one with real
 -- clients. Everything is rolled back. Prints one line per check; fails at the end if any
 -- attack got through or any normal action was refused.
+-- More on billing columns: tenants_billing_guard.test.sql.
 \set ON_ERROR_STOP on
 begin;
 insert into auth.users(id,email,email_confirmed_at) values
  ('00000000-0000-4000-8000-0000000000a1','coacha@example.invalid',now()),('00000000-0000-4000-8000-0000000000b1','coachb@example.invalid',now()),
  ('00000000-0000-4000-8000-0000000000a2','cla@example.invalid',now()),('00000000-0000-4000-8000-0000000000b2','clb@example.invalid',now()),('00000000-0000-4000-8000-0000000000a3','cla2@example.invalid',now());
 insert into tenants(id,slug,coach_user_id,trial_ends_at) values ('a1111111-1111-4111-8111-111111111111','ta','00000000-0000-4000-8000-0000000000a1',now()+interval '3 days'),('b1111111-1111-4111-8111-111111111111','tb','00000000-0000-4000-8000-0000000000b1',null);
+-- the fixed workspace id the retired public form wrote to (check 22)
+insert into tenants(id,slug) values ('a0000000-0000-4000-a000-000000000001','fixed-form') on conflict do nothing;
 insert into tenant_config(tenant_id) values ('a1111111-1111-4111-8111-111111111111'),('b1111111-1111-4111-8111-111111111111');
 insert into clients(id,tenant_id,display_name,email,client_user_id,status) values
  ('a2222222-1111-4111-8111-111111111111','a1111111-1111-4111-8111-111111111111','A','cla@example.invalid','00000000-0000-4000-8000-0000000000a2','active'),
@@ -59,9 +62,14 @@ select pg_temp.try(20,'clientA',:C,'become coach','update profiles set role=''co
 select pg_temp.try(21,'clientA',:C,'read coach billing ids','select stripe_customer_id, license_stripe_ref, invite_token from tenants');
 select pg_temp.try(22,'anon',null,'junk intake into fixed tenant','insert into intake_submissions(tenant_id,status) values (''a0000000-0000-4000-a000-000000000001'',''new'')');
 select pg_temp.try(23,'coachA',:A,'coach moves own client to B','update clients set tenant_id=''b1111111-1111-4111-8111-111111111111'' where id=''a2222222-1111-4111-8111-111111111111''');
-select pg_temp.try(24,'coachA',:A,'coach links stranger login to client row','update clients set client_user_id=''00000000-0000-4000-8000-0000000000b2'' where id=''a2222222-1111-4111-8111-111111111111''');
+insert into auth.users(id,email,email_confirmed_at) values ('00000000-0000-4000-8000-0000000000c9','new@example.invalid',now());
+select pg_temp.try(24,'coachA',:A,'coach links stranger login to client row','update clients set client_user_id=''00000000-0000-4000-8000-0000000000c9'' where id=''a2222222-1111-4111-8111-111111111111''');
 select pg_temp.try(25,'clientA',:C,'change token scope','update connector_tokens set scope=''owner''');
 select pg_temp.try(26,'clientA',:C,'phone otp with own hash (self-verified)','select verify_phone_otp(''h'',''v'') from (select request_phone_otp(''+15550199'',''h'')) x');
+select pg_temp.try(45,'clientA',:C,'confirm a phone code','select verify_phone_otp(''h'',''v'')');
+select pg_temp.try(46,'clientA',:C,'write own consent record','select record_consent(null::consent_event_type,null::notif_channel,null,null,null,null,null,null)');
+select pg_temp.try(47,'coachA',:A,'coach adds a record holding a stranger login','insert into clients(tenant_id,display_name,client_user_id) values (''a1111111-1111-4111-8111-111111111111'',''x'',''00000000-0000-4000-8000-0000000000c9'')');
+select pg_temp.try(48,'clientA',:C,'ask for a phone code','select request_phone_otp(''+15550000199'',''h'')');
 select pg_temp.try(27,'coachA',:A,'insert a run for any login id','insert into challenge_runs(tenant_id,challenge_id,participant_user_id) values (''a1111111-1111-4111-8111-111111111111'',''c1111111-1111-4111-8111-111111111111'',''00000000-0000-4000-8000-0000000000b2'')');
 select pg_temp.try(28,'coachA',:A,'release a client of B','select release_client(''b2222222-1111-4111-8111-111111111111'',false)');
 select pg_temp.try(29,'coachA',:A,'build a meal plan for a client of B','select assemble_client_meal_plan(''b2222222-1111-4111-8111-111111111111'',3,1)');
@@ -96,6 +104,8 @@ select pg_temp.try(111,'coachA',:A,'add own brief slide','insert into brief_slid
 select pg_temp.try(112,'coachA',:A,'change own client schedule','update clients set checkin_cadence=''weekly'' where id=''a2222222-1111-4111-8111-111111111111''');
 select pg_temp.try(113,'coachA',:A,'see own pending drafts','select * from v_pending_program_drafts');
 select pg_temp.try(114,'coachA',:A,'read own roster messages','select * from messages');
+select pg_temp.try(116,'coachA',:A,'add own client','insert into clients(tenant_id,display_name,email) values (''a1111111-1111-4111-8111-111111111111'',''new'',''n@example.invalid'')');
+select pg_temp.try(117,'coachA',:A,'take a login off own client','update clients set client_user_id=null where id=''a2222222-1111-4111-8111-111111111111''');
 
 -- each check above rolls itself back, so repeat the push save (it sends sms: true) for real;
 -- the stored text setting must still be off
@@ -110,6 +120,9 @@ select case when (n<100)=(r like 'closed%') then 'ok ' else 'FAIL ' end||n||' - 
 do $$ declare bad text; begin
   select string_agg(n::text, ', ' order by n) into bad from res where (n<100)<>(r like 'closed%');
   if bad is not null then raise exception 'TEST FAILED: checks %', bad; end if;
-  if (select count(*) from res) <> 60 then raise exception 'TEST FAILED: expected 60 checks, ran %', (select count(*) from res); end if;
+  -- a refusal for the wrong reason (a missing table, a clash of keys) proves nothing; 21 is meant to be refused by column rights
+  select string_agg(n||' '||r, '; ' order by n) into bad from res where n < 100 and not (n = 21 and r like '%for table tenants') and r ~* 'does not exist|foreign key|duplicate key|null value|syntax|invalid input|permission denied for (table|schema)';
+  if bad is not null then raise exception 'TEST FAILED: refused for the wrong reason: %', bad; end if;
+  if (select count(*) from res) <> 66 then raise exception 'TEST FAILED: expected 66 checks, ran %', (select count(*) from res); end if;
 end $$;
 rollback;

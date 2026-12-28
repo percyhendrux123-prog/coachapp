@@ -70,6 +70,14 @@ test("a save that fails is an error, never \"you are unsubscribed\"", async () =
   }
 });
 
+test("a record whose number changed since it was read is not opted out", async () => {
+  const k = kit(); const from = k.db.from;
+  k.db.from = (table) => { const q = from(table), up = q.update; q.update = (p) => { k.db.tables.clients[1].phone_e164 = "+15550000000"; return up(p); }; return q; };
+  await k.send({ From: PHONE, Body: "STOP" });
+  assert.deepEqual(k.sms(), [false, true, true]);
+  assert.deepEqual(k.db.tables.consent_events.map((e) => e.client_id), ["c1"], "and nothing is recorded for it");
+});
+
 test("START never switches texts back on", async () => {
   const k = kit();
   await k.send({ From: PHONE, Body: "STOP" });

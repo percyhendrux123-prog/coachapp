@@ -221,6 +221,12 @@ as a coach, a client and a stranger and tries to reach other people's rows and f
   code. Turning on CAPTCHA in Supabase (Authentication > Attack Protection) slows that down.
 - **An AI connection is only as safe as the AI app.** Whoever holds a connector token acts at its
   level until it is revoked. Keep tokens read-only unless the AI must write; revoke on the AI tab.
+- **An AI's form and the client's, at the same moment.** If the client answers yes in the app while a plan
+  from their AI's form is already being published, the yes is kept and holds everything after it, but
+  that one plan may already be out.
+- **Paying again before the pause.** A coach who buys a new hosting subscription while the late-payment
+  notices are still running is told the app is live, but the new subscription is attached only after the
+  account pauses and they open the same confirmation link again.
 - **Refunds.** A license checkout that was paid and later refunded still reads as paid. Access ends
   when its subscription does, so cancel the subscription when you refund.
 - **Files already named by older rows.** The file-path rule applies to rows written after

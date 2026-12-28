@@ -35,7 +35,7 @@ function kit(tables = {}) {
     const r = await handler(new Request(base, { method: "POST", headers: { "x-api-key": TOKEN }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) }));
     return (await r.json()).result.content[0].text;
   };
-  return { db, form, tool, signed, removed, get: (q) => handler(new Request(base + "/authorize?" + new URLSearchParams(q))) };
+  return { db, handler, form, tool, signed, removed, get: (q) => handler(new Request(base + "/authorize?" + new URLSearchParams(q))) };
 }
 const ask = { connector_token: TOKEN, redirect_uri: CLAUDE, code_challenge: CHALLENGE, state: "s" };
 
@@ -57,6 +57,14 @@ test("a known app gets a code that works exactly once", async () => {
   const got = await Promise.all([spend(), spend()]);
   assert.deepEqual(got.map((x) => x.status).sort(), [200, 400]);
   assert.equal((await got.find((x) => x.status === 200).json()).access_token, TOKEN);
+});
+
+test("registration takes a known app's address and refuses any other", async () => {
+  const k = kit();
+  const register = (redirect_uris) => k.handler(new Request("https://p.example.invalid/functions/v1/mcp/register", { method: "POST", body: JSON.stringify({ redirect_uris }) }));
+  const ok = await register([CLAUDE]);
+  assert.equal(ok.status, 201); assert.deepEqual((await ok.json()).redirect_uris, [CLAUDE]);
+  assert.equal((await register([CLAUDE, "https://evil.example.invalid/cb"])).status, 400);
 });
 
 test("a row naming another tenant's file is not turned into a link", async () => {

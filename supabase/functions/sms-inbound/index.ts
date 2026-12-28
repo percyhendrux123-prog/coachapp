@@ -62,8 +62,9 @@ Deno.serve(async (req) => {
           // sms_consent_at stays: it is the proof consent was once given. The withdrawal is
           // recorded beside it here and in consent_events.
           sms_opted_out_at: new Date().toISOString(),
-        }).eq("id", c.id);
+        }).eq("id", c.id).eq("phone_e164", phone).select("id");
         if (up.error) { failed.push(up.error.message); continue; }
+        if (!up.data?.length) continue; // its number changed since it was read: not this person's record now
         const ev = await event(c, "stop_keyword", { prior_state: { sms: wasOn }, new_state: { sms: false } });
         if (ev.error) failed.push(ev.error.message);
       }

@@ -8,7 +8,7 @@ const EXTRA = "https://grok.example.invalid/callback, https://two.example.invali
 const YES = [
   "https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback",
   "https://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com/connector/oauth/abc_123-X",
-  "https://www.cursor.com/agents/mcp/oauth/callback", "cursor://anysphere.cursor-mcp/oauth/callback",
+  "https://grok.com/connectors-oauth-exchange-code/", "https://www.cursor.com/agents/mcp/oauth/callback", "cursor://anysphere.cursor-mcp/oauth/callback",
   "http://localhost:8787/callback", "http://127.0.0.1:33418/", "http://[::1]:9/cb", "http://localhost/callback",
   "https://grok.example.invalid/callback", "https://two.example.invalid/cb",
 ];
@@ -20,6 +20,7 @@ const NO = [
   "http://localhost.evil.example.invalid/", "http://localhost@evil.example.invalid/", "http://user:pw@localhost/", "http://127.0.0.1.evil.example.invalid/",
   "http://localhost:80\\@evil.example.invalid/", "http://localhost/#frag", "https://localhost/callback", "http://169.254.169.254/",
   "javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", " https://claude.ai/api/mcp/auth_callback", "https://claude.ai/api/mcp/auth_callback\n",
+  "https://grok.com/connectors-oauth-exchange-code", "https://grok.com/connectors-oauth-exchange-code/x", "https://grok.com/", "https://evil.grok.com/connectors-oauth-exchange-code/",
   "https://grok.example.invalid/callback2", "https://grok.example.invalid/", "http://localhost/" + "a".repeat(600),
 ];
 

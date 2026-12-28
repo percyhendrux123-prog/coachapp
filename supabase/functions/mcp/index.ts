@@ -23,6 +23,7 @@
 // Protocol: JSON-RPC over POST (initialize / ping / tools/list / tools/call;
 // notifications → 202). GET/DELETE → 405 (no SSE stream; stateless mode).
 import { W9_TEXT } from "../intake-submit/healthOutcome.ts";
+import { BY_CONNECTOR, HEALTH_ROW, healthChanged, type HealthFile, healthLosses, healthRecord, healthRefusal, keepFlags, layYesOnTop, saveHealth, takenAway } from "../_shared/healthGuard.ts";
 import { admin, CORS, SUPABASE_URL, SERVICE_KEY } from "../_shared/challenge.ts";
 import { redirectAllowed, redirectLabel } from "../_shared/oauthRedirects.ts";
 import { inFolder } from "./storagePaths.ts";
@@ -260,8 +261,8 @@ async function handleOAuth(req: Request): Promise<Response | null> {
       const redirect_uri = form.get("redirect_uri") ?? "";
       const code_challenge = form.get("code_challenge") ?? "";
       const state = form.get("state") ?? "";
-      if (!token || !redirect_uri || !code_challenge) return authorizeForm(form, "Missing token or PKCE parameters.");
       if (!redirectAllowed(redirect_uri, EXTRA_REDIRECTS)) return refusedPage(redirect_uri);
+      if (!token || !code_challenge) return authorizeForm(form, "Missing token or PKCE parameters.");
       if (!(await connectorTokenValid(token))) return authorizeForm(form, "That connector token isn't valid (or was revoked). Generate a fresh one on your AI screen.");
       const expires = Date.now() + 5 * 60 * 1000;
       const code = await sealCode({ t: token, c: code_challenge, r: redirect_uri, e: expires });
@@ -271,6 +272,7 @@ async function handleOAuth(req: Request): Promise<Response | null> {
         expires_at: new Date(expires).toISOString(),
       });
       if (parked) return ojson({ error: "server_error", error_description: "could not store the code" }, 503);
+      console.log("mcp: connection code issued to", redirectLabel(redirect_uri));
       const sep = redirect_uri.includes("?") ? "&" : "?";
       const loc = `${redirect_uri}${sep}code=${encodeURIComponent(code)}${state ? `&state=${encodeURIComponent(state)}` : ""}`;
       return new Response(null, { status: 302, headers: { ...MCP_CORS, Location: loc } });
@@ -510,6 +512,42 @@ async function signPhotoPaths(ctx: Ctx, clientId: string, paths: string[]): Prom
 async function signDocumentPaths(ctx: Ctx, clientId: string, paths: string[]): Promise<Map<string, SignedPhoto>> {
   return signBucketPaths(DOC_BUCKET, DOC_SIGNED_URL_TTL_SECONDS, paths, `${ctx.tenantId}/${clientId}`);
 }
+
+// The health screen a write is checked against: the client's latest submitted one.
+async function healthOnFile(ctx: Ctx, clientId: string): Promise<any | null> {
+  const { data, error } = await sel(ctx, "intake_forms", HEALTH_ROW).eq("client_id", clientId).eq("status", "submitted")
+    .order("submitted_at", { ascending: false, nullsFirst: false }).order("created_at", { ascending: false }).limit(1);
+  if (error) throw new ToolError(`could not read the health screen on file: ${error.message}`);
+  return data?.[0] ?? null;
+}
+// Who, when, before and after, for every health answer an AI changes. The row goes in BEFORE the change:
+// no record, no change. It reads "started" until the change is saved, so a crash in between shows too.
+async function healthChange(ctx: Ctx, tool: string, clientId: string, before: HealthFile, after: { answers: Record<string, unknown>; health_flags: unknown }) {
+  if (!healthChanged(before, after)) return async (_state: "saved" | "not_saved") => {};
+  const summary = {
+    client_id: clientId, via: tool, token_owner: ctx.createdBy,
+    before: before ? healthRecord(before.answers, before.health_flags) : null,
+    after: healthRecord(after.answers, after.health_flags),
+  };
+  const { data, error } = await insTenant(ctx, "connector_audit", { token_id: ctx.tokenId, tool: "health_answers_changed", summary: { ...summary, state: "started" } }).select("id").single();
+  if (error || !data?.id) throw new ToolError("Nothing was changed: the record of this health change could not be written. Try again.");
+  return async (state: "saved" | "not_saved") => {
+    const { error: e } = await admin().from("connector_audit").update({ summary: { ...summary, state, ok: state === "saved" } }).eq("id", data.id).eq("tenant_id", ctx.tenantId);
+    if (e) console.error("mcp: health change record not closed:", e.message);
+  };
+}
+// A first screen keyed in here was checked against an empty file. If the client sent their own form in between,
+// this one now sits on top of it. Whatever theirs says yes to is laid on this one, so it still holds.
+async function keepNewerYes(ctx: Ctx, tool: string, clientId: string, id: string): Promise<string[]> {
+  try {
+    return await layYesOnTop(admin(), ctx.tenantId, clientId, (rows) => (rows[0].id === id && rows[1] ? { top: rows[0], under: [rows[1]] } : null),
+      (before, after) => healthChange(ctx, tool, clientId, before, after));
+  } catch (e) {
+    console.error("mcp: health screen not checked after a new form:", (e as Error).message);
+    throw new ToolError("The client's health screen may have changed while this ran, and it could not be checked. Read the health screen before relying on this.");
+  }
+}
+const HEALTH_KEPT = "The client answered the health screen in the app while this ran. Their yes was kept, so nothing new goes out until it is reviewed.";
 
 async function ownedClient(ctx: Ctx, clientId: string) {
   const { data } = await sel(ctx, "clients", F.client).eq("id", clientId).maybeSingle();
@@ -2025,7 +2063,9 @@ const COACH_TOOLS: Tool[] = [
     description:
       "Key intake in on a client's behalf when they cannot self-serve the form (phone consult, in person). " +
       "Merges into the client's existing intake — passing three fields never erases the other five; pass an " +
-      "explicit null to clear one. Refuses unknown values for goal / equipment / experience / days_per_week / " +
+      "explicit null to clear one. A yes on the health screen, or a medication note, can be added here and never " +
+      "taken away: the client answers again in the app, or the coach reviews it in the app. To add a medication, send " +
+      "the note on file with the new one after it. Refuses unknown values for goal / equipment / experience / days_per_week / " +
       "injuries rather than storing them, and refuses to write waiver or signature fields at all: the client " +
       "signs that themselves. PAR-Q answers must be true or false; omit a question that was not asked rather " +
       "than sending a placeholder. Intake does not write profile unless sync_profile is true; sync copies only " +
@@ -2045,43 +2085,45 @@ const COACH_TOOLS: Tool[] = [
       const invalid = validateIntakeAnswers(incoming);
       if (invalid) throw new ToolError(invalid);
 
-      const existingRows = await must(
-        sel(ctx, "intake_forms", "id, answers, health_flags").eq("client_id", a.client_id).eq("status", "submitted")
-          .order("submitted_at", { ascending: false }).limit(1),
-        "update_client_onboarding.read",
-      );
-      const existing = (existingRows as any[])[0] ?? null;
+      const existing = await healthOnFile(ctx, a.client_id);
       const merged = mergeIntakeAnswers(existing?.answers ?? {}, incoming);
-      const health_flags = computeHealthFlags(merged);
+      const lost = healthLosses(existing, merged);
+      if (lost.length) throw new ToolError(healthRefusal(lost));
+      const health_flags = keepFlags(existing, merged);
       const now = new Date().toISOString();
 
       let mode: "created" | "updated";
       let id: string;
+      const close = await healthChange(ctx, "update_client_onboarding", a.client_id, existing, { answers: merged, health_flags });
       if (existing) {
-        const { error } = await admin().from("intake_forms")
-          .update({ answers: merged, health_flags })
-          .eq("id", existing.id).eq("tenant_id", ctx.tenantId);
-        if (error) throw new ToolError(error.message);
+        const problem = await saveHealth(admin(), ctx.tenantId, existing, { answers: merged, health_flags });
+        if (problem) { await close("not_saved"); throw new ToolError(problem); }
         mode = "updated";
         id = existing.id;
       } else {
         // intake_forms.token is a single-use client invite credential. A coach-keyed row still
         // needs one (NOT NULL), so it is minted already spent and already expired — it can
-        // never be handed to anyone or used to persist a second draft.
+        // never be handed to anyone or used to persist a second draft. It is the same for the same client
+        // and the column is unique, so of two first screens sent at once only one is saved.
         const { data, error } = await insTenant(ctx, "intake_forms", {
           client_id: a.client_id,
-          token: `coachkeyed_${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, ""),
+          token: `coachkeyed_${await sha256hex(`${SERVICE_KEY}|first-screen|${a.client_id.toLowerCase()}`)}`,
           status: "submitted",
-          answers: merged,
+          answers: { ...merged, ...BY_CONNECTOR },
           health_flags,
           submitted_at: now,
           expires_at: now,
           token_consumed_at: now,
         }).select("id").single();
-        if (error) throw new ToolError(error.message);
+        if (error) {
+          await close("not_saved");
+          throw new ToolError(error.code === "23505" ? "Nothing was changed: a first health screen for this client was just saved by another call. Read it, then retry." : error.message);
+        }
         mode = "created";
         id = data.id;
       }
+      await close("saved");
+      const kept = existing ? [] : await keepNewerYes(ctx, "update_client_onboarding", a.client_id, id);
 
       const profilePatch = profileMetricsFromAnswers(incoming);
       let profile_sync: unknown = { status: "not_requested" };
@@ -2104,7 +2146,8 @@ const COACH_TOOLS: Tool[] = [
         mode,
         intake_id: id,
         keys_set: Object.keys(incoming),
-        health_flags,
+        health_flags: kept.length ? kept : health_flags,
+        ...(kept.length ? { health_note: HEALTH_KEPT } : {}),
         missing: completeness,
         note: completeness.programmable
           ? "Intake is complete enough to generate a program."
@@ -3095,6 +3138,11 @@ const COACH_TOOLS: Tool[] = [
         `the same as no: ${missingHealth.join(", ")}.`,
       );
 
+      // The screen on file outranks what this call says about it.
+      const onFile = await healthOnFile(ctx, a.client_id);
+      const lost = takenAway(onFile, answers);
+      if (lost.length) throw new ToolError(healthRefusal(lost));
+
       const plan = generatePlan(answers);
 
       const { data: cfg } = await sel(ctx, "tenant_config", "program_approval_gate").maybeSingle();
@@ -3875,27 +3923,33 @@ const CLIENT_TOOLS: Tool[] = [
     run: async (ctx, a) => {
       // P33 (review round 1): while the person's latest health screen is on hold or not
       // eligible, an assistant cannot re-answer it. The person does that in the app.
-      const { data: latest } = await admin().from("intake_forms").select("id, health_flags")
-        .eq("client_id", ctx.clientId!).eq("tenant_id", ctx.tenantId).eq("status", "submitted")
-        .order("submitted_at", { ascending: false, nullsFirst: false }).order("created_at", { ascending: false }).limit(1);
-      const li = latest?.[0];
+      const li = await healthOnFile(ctx, ctx.clientId!);
       if (li && Array.isArray(li.health_flags) && li.health_flags.length > 0) {
         const { data: built } = await admin().from("program_drafts").select("id")
           .eq("intake_id", li.id).eq("tenant_id", ctx.tenantId).eq("status", "published").limit(1);
         if (!built?.length) return { status: "health_hold", message: W9_TEXT };
       }
+      const answers = a.answers;
+      if (!answers || typeof answers !== "object" || Array.isArray(answers)) throw new ToolError("answers must be an object of intake keys");
+      if (answers.medications != null && typeof answers.medications !== "string") throw new ToolError("medications must be text");
+      // Asked before a new form is made. The new form becomes the latest screen, so a "no" here would clear the file.
+      const lost = takenAway(li, answers);
+      if (lost.length) throw new ToolError(healthRefusal(lost));
       const { data: token, error: tErr } = await admin().rpc("mint_intake_token_for_client", { p_client_id: ctx.clientId });
       if (tErr) {
         const m = tErr.message || "";
         if (m.includes("too_soon:")) throw new ToolError(`you can regenerate again on ${m.split("too_soon:")[1].slice(0, 10)}`);
         throw new ToolError(m);
       }
+      const close = await healthChange(ctx, "regenerate_my_plan", ctx.clientId!, li, { answers, health_flags: computeHealthFlags(answers) });
       const res = await fetch(`${SUPABASE_URL}/functions/v1/intake-submit`, {
         method: "POST",
         headers: { "Content-Type": "application/json", apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}` },
-        body: JSON.stringify({ token, answers: a.answers }),
+        body: JSON.stringify({ token, answers: { ...answers, ...BY_CONNECTOR } }), // so intake-submit checks for a yes underneath before it builds
       });
       const out = await res.json().catch(() => ({}));
+      // A 5xx can come after the answers were saved, so that record stays "started" instead of claiming either.
+      if (res.status < 500) await close(res.ok ? "saved" : "not_saved");
       if (!res.ok) throw new ToolError(out?.error || `intake-submit ${res.status}`);
       // P33: a flagged screen builds nothing. The assistant gets the status and W9, never an id
       // or a path it could use to confirm anything; the person does that in the app.

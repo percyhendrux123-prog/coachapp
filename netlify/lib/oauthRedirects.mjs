@@ -12,6 +12,7 @@ const KNOWN = [
   "https://claude.ai/api/mcp/auth_callback",
   "https://claude.com/api/mcp/auth_callback",
   "https://chatgpt.com/connector_platform_oauth_redirect",
+  "https://grok.com/connectors-oauth-exchange-code/", // docs.x.com/x-ads-api/mcp, "Grok Bot"
   "https://www.cursor.com/agents/mcp/oauth/callback",
   "cursor://anysphere.cursor-mcp/oauth/callback",
 ];
