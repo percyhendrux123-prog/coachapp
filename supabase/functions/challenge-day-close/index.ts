@@ -15,18 +15,27 @@ import { OWNER_TENANT_SLUG } from "../_shared/owner.ts";
 // Convert the participant (a prospect auth user) into a client record, or update the
 // existing one, so the coach sees them on the roster and can make the commitment call.
 // No billing fields are touched here — nothing is charged and nothing claims to be.
-async function linkClient(db: any, challenge: any, run: any, email?: string): Promise<string> {
+// An email match may only fill an EMPTY seat, and only for a confirmed address. A row that
+// already has a login keeps it: otherwise finishing a challenge could take over a client's row.
+async function linkClient(db: any, challenge: any, run: any, email?: string, emailConfirmed = false): Promise<string> {
   const tenantId = challenge.tenant_id;
   const fields = {
     tenant_id: tenantId, client_user_id: run.participant_user_id, email: email ?? null,
   };
   // Find an existing client by auth user → email (in that order).
-  let client = (await db.from("clients").select("id").eq("tenant_id", tenantId).eq("client_user_id", run.participant_user_id).maybeSingle()).data;
-  if (!client && email) client = (await db.from("clients").select("id").eq("tenant_id", tenantId).eq("email", email).maybeSingle()).data;
-
-  if (client) {
-    await db.from("clients").update(fields).eq("id", client.id);
-    return client.id;
+  const mine = await db.from("clients").select("id").eq("tenant_id", tenantId).eq("client_user_id", run.participant_user_id).maybeSingle();
+  if (mine.error) throw new Error("client lookup: " + mine.error.message);
+  if (mine.data) return mine.data.id;
+  if (email) {
+    const byEmail = await db.from("clients").select("id, client_user_id").eq("tenant_id", tenantId).eq("email", email).maybeSingle();
+    if (byEmail.error) throw new Error("client lookup: " + byEmail.error.message);
+    if (byEmail.data) {
+      if (byEmail.data.client_user_id || !emailConfirmed)
+        throw new Error("client link: this email is already on another client record — the coach needs to link it");
+      const up = await db.from("clients").update(fields).eq("id", byEmail.data.id).is("client_user_id", null).select("id");
+      if (up.error || !up.data?.length) throw new Error("client link: " + (up.error?.message ?? "the record was claimed a moment ago"));
+      return byEmail.data.id;
+    }
   }
   const ins = await db.from("clients").insert({
     ...fields, status: "invited", display_name: email ? String(email).split("@")[0] : "Challenge Winner",
@@ -70,7 +79,7 @@ async function settleReward(db: any, challenge: any, run: any) {
     }
     const { data: u } = await admin().auth.admin.getUserById(run.participant_user_id);
     const email = u?.user?.email ?? undefined;
-    const clientId = await linkClient(db, challenge, run, email);
+    const clientId = await linkClient(db, challenge, run, email, Boolean(u?.user?.email_confirmed_at));
     await db.from("challenge_runs").update({ status: "rewarded", client_id: clientId }).eq("id", run.id);
     // Only now does a client_id exist to attach the notification to — covers both the
     // immediate path and the retry path (run.status === "perfect_week") in one place.

@@ -24,6 +24,8 @@
 // notifications → 202). GET/DELETE → 405 (no SSE stream; stateless mode).
 import { W9_TEXT } from "../intake-submit/healthOutcome.ts";
 import { admin, CORS, SUPABASE_URL, SERVICE_KEY } from "../_shared/challenge.ts";
+import { redirectAllowed, redirectLabel } from "../_shared/oauthRedirects.ts";
+import { inFolder } from "./storagePaths.ts";
 import { OWNER_TENANT_SLUG } from "../_shared/owner.ts";
 import { closeDayCore } from "../_shared/workoutDay.ts";
 import { resolveEffectiveDays } from "../_shared/effectiveDays.ts";
@@ -141,8 +143,10 @@ async function authenticate(req: Request): Promise<Ctx | null> {
 // sub-paths (Supabase routes them here) and make the access token BE the coach's
 // existing connector token — so authenticate() above is the real authorizer and
 // the DB-enforced coach/client + read/read_write scoping is unchanged. Auth codes
-// are stateless: an AES-GCM sealed blob (key derived from SERVICE_KEY), 5-min TTL,
-// PKCE-bound — no new table, no new secret.
+// are an AES-GCM sealed blob (key derived from SERVICE_KEY), 5-min TTL, PKCE-bound; a hash
+// of each one waits in oauth_codes and is deleted on exchange, so a code works once. A code
+// only goes to a known AI app or the person's own computer (_shared/oauthRedirects.ts).
+const EXTRA_REDIRECTS = Deno.env.get("MCP_REDIRECT_URIS") || "";
 const OAUTH_BASE = `${SUPABASE_URL}/functions/v1/mcp`;
 const RESOURCE_METADATA_URL = `${OAUTH_BASE}/.well-known/oauth-protected-resource`;
 
@@ -185,12 +189,21 @@ async function connectorTokenValid(raw: string): Promise<boolean> {
 }
 const esc = (s: string) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+const PAGE_HEADERS = {
+  "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+  "X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'", "Referrer-Policy": "no-referrer",
+};
 function authorizeForm(q: URLSearchParams, err = ""): Response {
   const hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "response_type", "scope"]
     .map((k) => `<input type="hidden" name="${k}" value="${esc(q.get(k) ?? "")}">`).join("");
   return new Response(
-    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect your AI — Coaching app</title><body style="font-family:system-ui;max-width:420px;margin:8vh auto;padding:0 20px;color:#111"><h1 style="font-size:22px">Connect your AI to your coaching app</h1><p style="color:#555;font-size:14px">Paste the connector token from your app's <b>AI</b> screen. This authorizes your AI at the access level of that token.</p>${err ? `<p style="color:#c00;font-size:14px">${esc(err)}</p>` : ""}<form method="POST" action="${OAUTH_BASE}/authorize">${hidden}<input name="connector_token" autocomplete="off" autofocus placeholder="Connector code" style="width:100%;padding:12px;font-size:15px;border:1px solid #bbb;border-radius:10px;box-sizing:border-box"><button style="margin-top:12px;width:100%;padding:12px;font-size:15px;border:0;border-radius:10px;background:#111;color:#fff">Authorize</button></form></body>`,
-    { status: 200, headers: { ...MCP_CORS, "Content-Type": "text/html; charset=utf-8" } });
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect your AI — Coaching app</title><body style="font-family:system-ui;max-width:420px;margin:8vh auto;padding:0 20px;color:#111"><h1 style="font-size:22px">Connect your AI to your coaching app</h1><p style="color:#555;font-size:14px">Paste the connector token from your app's <b>AI</b> screen. This gives <b>${esc(redirectLabel(q.get("redirect_uri") ?? ""))}</b> the access level of that token. Only continue if you started this from that app yourself.</p>${err ? `<p style="color:#c00;font-size:14px">${esc(err)}</p>` : ""}<form method="POST" action="${OAUTH_BASE}/authorize">${hidden}<input name="connector_token" autocomplete="off" autofocus placeholder="Connector code" style="width:100%;padding:12px;font-size:15px;border:1px solid #bbb;border-radius:10px;box-sizing:border-box"><button style="margin-top:12px;width:100%;padding:12px;font-size:15px;border:0;border-radius:10px;background:#111;color:#fff">Authorize</button></form></body>`,
+    { status: 200, headers: PAGE_HEADERS });
+}
+function refusedPage(uri: string): Response {
+  return new Response(
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect your AI</title><body style="font-family:system-ui;max-width:420px;margin:8vh auto;padding:0 20px;color:#111"><h1 style="font-size:22px">This link can't be used</h1><p style="color:#555;font-size:14px">It would send your access to <b>${esc(redirectLabel(uri))}</b>, which is not on this app's list of AI apps. Nothing was shared. If you started from an AI app you trust, ask whoever runs this coaching app to add its callback address (setting: MCP_REDIRECT_URIS).</p></body>`,
+    { status: 400, headers: PAGE_HEADERS });
 }
 
 // Returns a Response for any OAuth sub-path, else null (→ normal MCP handling).
@@ -217,6 +230,9 @@ async function handleOAuth(req: Request): Promise<Response | null> {
   if (ends("/register") && req.method === "POST") {
     let body: any = {};
     try { body = await req.json(); } catch { /* tolerate empty */ }
+    const uris: unknown[] = Array.isArray(body?.redirect_uris) ? body.redirect_uris : [];
+    if (uris.some((u) => !redirectAllowed(u, EXTRA_REDIRECTS)))
+      return ojson({ error: "invalid_redirect_uri", error_description: "callback address not on this server's list (setting: MCP_REDIRECT_URIS)" }, 400);
     // RFC 7591 §3.2.1: echo the client's submitted metadata back, plus the
     // issued client_id and timestamps. client_id is not otherwise validated
     // (public PKCE client), so a static id pasted into the connector also works.
@@ -229,12 +245,15 @@ async function handleOAuth(req: Request): Promise<Response | null> {
       token_endpoint_auth_method: body?.token_endpoint_auth_method ?? "none",
       grant_types: body?.grant_types ?? ["authorization_code"],
       response_types: body?.response_types ?? ["code"],
-      redirect_uris: body?.redirect_uris ?? [],
+      redirect_uris: uris,
     }, 201);
   }
 
   if (ends("/authorize")) {
-    if (req.method === "GET") return authorizeForm(new URL(req.url).searchParams);
+    if (req.method === "GET") {
+      const q = new URL(req.url).searchParams;
+      return redirectAllowed(q.get("redirect_uri"), EXTRA_REDIRECTS) ? authorizeForm(q) : refusedPage(q.get("redirect_uri") ?? "");
+    }
     if (req.method === "POST") {
       const form = new URLSearchParams(await req.text());
       const token = (form.get("connector_token") ?? "").trim();
@@ -242,8 +261,16 @@ async function handleOAuth(req: Request): Promise<Response | null> {
       const code_challenge = form.get("code_challenge") ?? "";
       const state = form.get("state") ?? "";
       if (!token || !redirect_uri || !code_challenge) return authorizeForm(form, "Missing token or PKCE parameters.");
+      if (!redirectAllowed(redirect_uri, EXTRA_REDIRECTS)) return refusedPage(redirect_uri);
       if (!(await connectorTokenValid(token))) return authorizeForm(form, "That connector token isn't valid (or was revoked). Generate a fresh one on your AI screen.");
-      const code = await sealCode({ t: token, c: code_challenge, r: redirect_uri, e: Date.now() + 5 * 60 * 1000 });
+      const expires = Date.now() + 5 * 60 * 1000;
+      const code = await sealCode({ t: token, c: code_challenge, r: redirect_uri, e: expires });
+      // The row holds no token: the code itself does, sealed. Its hash is here to be spent once.
+      const { error: parked } = await admin().from("oauth_codes").insert({
+        code: await sha256hex(code), connector_token: "sealed-in-code", code_challenge, redirect_uri,
+        expires_at: new Date(expires).toISOString(),
+      });
+      if (parked) return ojson({ error: "server_error", error_description: "could not store the code" }, 503);
       const sep = redirect_uri.includes("?") ? "&" : "?";
       const loc = `${redirect_uri}${sep}code=${encodeURIComponent(code)}${state ? `&state=${encodeURIComponent(state)}` : ""}`;
       return new Response(null, { status: 302, headers: { ...MCP_CORS, Location: loc } });
@@ -262,6 +289,9 @@ async function handleOAuth(req: Request): Promise<Response | null> {
     if (!obj || typeof obj.e !== "number" || obj.e < Date.now()) return ojson({ error: "invalid_grant", error_description: "code expired" }, 400);
     if (obj.r !== redirect_uri) return ojson({ error: "invalid_grant", error_description: "redirect_uri mismatch" }, 400);
     if (!verifier || !(await pkceOk(verifier, obj.c))) return ojson({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
+    const { data: spent, error: spendErr } = await admin().from("oauth_codes").delete().eq("code", await sha256hex(code)).select("code");
+    if (spendErr) return ojson({ error: "server_error", error_description: "could not check the code" }, 503);
+    if (spent?.length !== 1) return ojson({ error: "invalid_grant", error_description: "code already used" }, 400);
     return ojson({ access_token: obj.t, token_type: "Bearer", scope: "mcp" });
   }
 
@@ -435,13 +465,16 @@ export type SignedPhoto = { photo_path: string; url: string | null; url_error: s
 const DOC_BUCKET = "client-documents";
 const DOC_SIGNED_URL_TTL_SECONDS = 300;
 
-async function signBucketPaths(bucket: string, ttlSeconds: number, paths: string[]): Promise<Map<string, SignedPhoto>> {
+// `folder` is the only place this caller's files live. Signing runs with full rights, so a row
+// that names a file elsewhere must not become a working link to it.
+async function signBucketPaths(bucket: string, ttlSeconds: number, paths: string[], folder: string): Promise<Map<string, SignedPhoto>> {
   const out = new Map<string, SignedPhoto>();
   const toSign: string[] = [];
   for (const p of paths) {
     if (!p) continue;
     // Legacy rows may already hold a real URL; those pass through untouched.
     if (/^https?:\/\//i.test(p)) out.set(p, { photo_path: p, url: p, url_error: null });
+    else if (!inFolder(p, folder)) out.set(p, { photo_path: p, url: null, url_error: "this record names a file outside its own folder" });
     else if (!out.has(p)) toSign.push(p);
   }
   if (!toSign.length) return out;
@@ -471,11 +504,11 @@ async function signBucketPaths(bucket: string, ttlSeconds: number, paths: string
   return out;
 }
 
-async function signPhotoPaths(paths: string[]): Promise<Map<string, SignedPhoto>> {
-  return signBucketPaths(PHOTO_BUCKET, SIGNED_URL_TTL_SECONDS, paths);
+async function signPhotoPaths(ctx: Ctx, clientId: string, paths: string[]): Promise<Map<string, SignedPhoto>> {
+  return signBucketPaths(PHOTO_BUCKET, SIGNED_URL_TTL_SECONDS, paths, `${ctx.tenantId}/${clientId}`);
 }
-async function signDocumentPaths(paths: string[]): Promise<Map<string, SignedPhoto>> {
-  return signBucketPaths(DOC_BUCKET, DOC_SIGNED_URL_TTL_SECONDS, paths);
+async function signDocumentPaths(ctx: Ctx, clientId: string, paths: string[]): Promise<Map<string, SignedPhoto>> {
+  return signBucketPaths(DOC_BUCKET, DOC_SIGNED_URL_TTL_SECONDS, paths, `${ctx.tenantId}/${clientId}`);
 }
 
 async function ownedClient(ctx: Ctx, clientId: string) {
@@ -863,7 +896,7 @@ const COACH_TOOLS: Tool[] = [
           .order("taken_at", { ascending: false }).limit(a?.limit ?? 20),
         "list_progress_photos",
       ) as any[];
-      const signed = await signPhotoPaths(rows.map((r) => r.photo_url));
+      const signed = await signPhotoPaths(ctx, a.client_id, rows.map((r) => r.photo_url));
       return rows.map((r) => ({
         ...r,
         ...(signed.get(r.photo_url) ?? { photo_path: r.photo_url, url: null, url_error: "not signed" }),
@@ -893,7 +926,7 @@ const COACH_TOOLS: Tool[] = [
       // is a real fact about a failed write (src/lib/client.js records exactly that failure mode).
       const attachedPaths: string[] = Array.isArray(checkin.photo_urls) ? checkin.photo_urls.filter(Boolean) : [];
       const timelineRows = sectionRows(photoS as Section<any[]>);
-      const signed = await signPhotoPaths([...attachedPaths, ...timelineRows.map((r) => r.photo_url)]);
+      const signed = await signPhotoPaths(ctx, checkin.client_id, [...attachedPaths, ...timelineRows.map((r) => r.photo_url)]);
       const blank = (p: string) => ({ photo_path: p, url: null, url_error: "not signed" });
 
       return {
@@ -962,7 +995,7 @@ const COACH_TOOLS: Tool[] = [
         return { date: best.date, weight: best.weight, days_from_photo: Math.round(Math.abs(Date.parse(`${best.date}T00:00:00Z`) - t) / 86400000) };
       };
 
-      const signed = await signPhotoPaths([before.photo_url, after.photo_url]);
+      const signed = await signPhotoPaths(ctx, a.client_id, [before.photo_url, after.photo_url]);
       const view = (p: any) => ({
         id: p.id, taken_at: p.taken_at, pose_tag: p.pose_tag, source_checkin_id: p.source_checkin_id,
         ...(signed.get(p.photo_url) ?? { photo_path: p.photo_url, url: null, url_error: "not signed" }),
@@ -2345,7 +2378,7 @@ const COACH_TOOLS: Tool[] = [
         .order("created_at", { ascending: false }).limit(a?.limit ?? 50);
       if (a?.kind) q = q.eq("kind", a.kind);
       const rows = await must(q, "list_client_documents") as any[];
-      const signed = await signDocumentPaths(rows.map((r) => r.storage_path));
+      const signed = await signDocumentPaths(ctx, a.client_id, rows.map((r) => r.storage_path));
       return {
         client_id: a.client_id,
         documents: rows.map((r) => ({
@@ -2365,7 +2398,7 @@ const COACH_TOOLS: Tool[] = [
     run: async (ctx, a) => {
       const { data } = await sel(ctx, "client_documents", F.document).eq("id", a.document_id).maybeSingle() as { data: any };
       if (!data) throw notFound("document");
-      const signed = await signDocumentPaths([data.storage_path]);
+      const signed = await signDocumentPaths(ctx, data.client_id, [data.storage_path]);
       return {
         ...data,
         ...(signed.get(data.storage_path) ?? { photo_path: data.storage_path, url: null, url_error: "not signed" }),
@@ -3519,8 +3552,10 @@ const COACH_TOOLS: Tool[] = [
       if (!data) throw notFound("slide");
       // Best-effort: the row is the source of truth; a stray file in the public
       // marketing bucket is cosmetic and stated rather than silently ignored.
-      const removal = await admin().storage.from("brand").remove([data.image_path])
-        .then(() => null, (e: Error) => e.message || "storage removal failed");
+      const removal = !inFolder(data.image_path, ctx.tenantId)
+        ? "the slide named a file outside this coach's folder, so no file was deleted"
+        : await admin().storage.from("brand").remove([data.image_path])
+          .then((r) => r.error?.message ?? null, (e: Error) => e.message || "storage removal failed");
       return { removed: true, image_file_removed: removal == null, ...(removal ? { image_file_note: removal } : {}) };
     },
   },

@@ -308,13 +308,16 @@ You can add these any time. Each one is separate.
   `APP_ORIGIN` must be set to your site address; signup refuses without it.
 - **Payments with Stripe.** Create your products and prices in Stripe, then set the
   `STRIPE_*` settings listed in `.env.example` in Supabase **Edge Functions > Secrets**, and add a
-  Stripe webhook for `checkout.session.completed` pointing at
+  Stripe webhook for `checkout.session.completed` and `checkout.session.async_payment_succeeded`
+  (bank payments that clear days later) pointing at
   `<your Supabase URL>/functions/v1/stripe-webhook`. A checkout whose price is not set refuses
   with a clear message instead of charging anyone.
 - **Connect an AI assistant (such as Claude) to your coaching data.** In Netlify
   **Site configuration > Environment variables**, add `SUPABASE_SERVICE_ROLE_KEY` (the secret
   service_role key from Supabase Project Settings > API Keys), then redeploy. Then create a
-  connector token in the coach console on the **AI** tab.
+  connector token in the coach console on the **AI** tab. Claude, ChatGPT, Cursor and apps on your
+  own computer work as they are. For any other AI app, add its callback address to
+  `MCP_REDIRECT_URIS`, in Netlify and in Supabase **Edge Functions > Secrets**.
 - **Your own domain.** Netlify **Domain management > Add a domain**. After it works, repeat steps
   20 and 21 with the new address and redeploy once, so the server functions learn the new address.
 

@@ -164,8 +164,14 @@ export function mapArchiveMeal(clientId: string, meal: any, adherence: any | nul
 // ─── progress photos ────────────────────────────────────────────────────
 export function buildPhotoPath(tenantId: string, clientId: string, photo: any): string {
   const ext = photo.mime_type === "image/png" ? "png" : photo.mime_type === "image/jpeg" ? "jpg" : "bin";
+  if (!isSafeTrainerizeId(photo.trainerize_id)) throw new Error("trainerize_id is not usable in a file name");
   return `${tenantId}/${clientId}/trainerize-${photo.trainerize_id}.${ext}`;
 }
+// The id comes from the uploaded file. In a storage path "../" would point at another client.
+export const isSafeTrainerizeId = (id: unknown): boolean =>
+  (typeof id === "string" || typeof id === "number") && /^[A-Za-z0-9_-]{1,100}$/.test(String(id));
+export const photoContentType = (mime: unknown): string =>
+  mime === "image/png" || mime === "image/jpeg" ? mime : "application/octet-stream";
 
 export function decodePhotoBase64(b64: unknown): { ok: true; bytes: Uint8Array } | { ok: false; reason: string } {
   if (typeof b64 !== "string" || b64.length === 0) return { ok: false, reason: "empty data_base64" };

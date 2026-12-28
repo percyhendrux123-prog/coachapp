@@ -33,7 +33,7 @@
 import Stripe from "npm:stripe@17";
 import { admin, json, STRIPE_KEY } from "../_shared/challenge.ts";
 import {
-  accessFor, GRACE_DAYS, graceNotice, resolveGraceStage, resolvedNotice,
+  accessFor, GRACE_DAYS, graceClockIsSpent, graceNotice, resolveGraceStage, resolvedNotice,
   TRIAL_DAYS, trialWarningNotice, trialEndedNotice,
 } from "./grace.ts";
 
@@ -200,6 +200,12 @@ Deno.serve(async (req) => {
         .select().single();
       if (ins.error) { failures.push({ slug: t.slug, stage: "grace_insert", error: ins.error.message }); return; }
       graceRow = ins.data;
+    } else if (graceClockIsSpent(graceRow.stage, t.status)) {
+      const again = await db.from("tenant_payment_grace")
+        .update({ bad_status_since: new Date().toISOString(), stage: 0, last_notice_at: null })
+        .eq("tenant_id", t.id).select().single();
+      if (again.error) { failures.push({ slug: t.slug, stage: "grace_restart", error: again.error.message }); return; }
+      graceRow = again.data;
     }
 
     const daysSinceBad = (Date.now() - new Date(graceRow.bad_status_since).getTime()) / 86400000;

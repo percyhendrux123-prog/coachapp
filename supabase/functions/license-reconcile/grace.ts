@@ -31,6 +31,13 @@ export function resolveGraceStage(daysSinceBad: number, currentStage: number): n
   return Math.max(target, currentStage);
 }
 
+// A finished clock (stage 4 = suspended) on a tenant that is active again belongs to an
+// earlier lapse. Left alone, the stage can never rise again, so the tenant would never be
+// noticed or suspended a second time. Start over: day 0, first notice.
+export function graceClockIsSpent(stage: number, tenantStatus: string): boolean {
+  return stage >= 4 && tenantStatus === "active";
+}
+
 // Notice copy. Plain and direct — this is a billing notice, not marketing content.
 //
 // `reason` distinguishes two different facts that both land a tenant in the same grace

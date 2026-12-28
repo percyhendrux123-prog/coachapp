@@ -14,10 +14,16 @@ can manage. This is a volunteer project with no bounty.
   applies to you.
 - Keep the Supabase service role key, Stripe secret key and every other secret in Supabase or
   Netlify secrets only. Only `VITE_*` values belong in the frontend, and only public ones.
-- Row level security is enabled on every table. Do not disable it or add broad policies to make
+- A checkout reactivates a paused coach account only when it is new to that account and its
+  subscription is live in Stripe at that moment.
+- Row level security is enabled on every table, and a view must be created with
+  `security_invoker = on` or it ignores those rules. Do not disable it or add broad policies to make
   something work; add a narrow policy or a `security definer` function with an explicit check.
-- Connector tokens for AI assistants are stored as hashes. Give an assistant read scope unless it
+- Connector tokens for AI assistants are stored as hashes. During sign-in the token waits, for up to
+  five minutes, sealed with the one-time code; only a hash of that code is stored, so the table
+  alone opens nothing. Codes go only to known AI apps and the person's own computer. Give an assistant read scope unless it
   needs to write, and revoke tokens you no longer use.
+- `sms-inbound` accepts only requests signed by Twilio and refuses until `TWILIO_AUTH_TOKEN` is set.
 - Run the database tests in `supabase/tests/` against a branch or local database, never one that
   holds real clients.
 - The self-serve plan's health screen is self-report and nobody at the app reviews it. A yes on a
