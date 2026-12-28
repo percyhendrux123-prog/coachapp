@@ -17398,6 +17398,398 @@ reset check_function_bodies;
 reset client_min_messages;
 reset row_security;
 
+-- ===== migration 20261228150000_close_access_gaps.sql =====
+-- Access-rule hardening, 2026-12-28. Each block closes one way around the row rules that was
+-- reproduced on a local database first. The attacks are kept as a test:
+-- supabase/tests/access_rules.test.sql fails on the schema before this file and passes after it.
+
+-- 1. v_pending_program_drafts ran with its owner's rights, so row level security on
+--    program_drafts and clients did not apply to it, and it was granted to anon: a signed-out
+--    visitor holding the public key could read every pending draft's name, email and health
+--    flags. It now runs as the caller, and only signed-in users and the server may read it.
+alter view public.v_pending_program_drafts set (security_invoker = on);
+revoke all on public.v_pending_program_drafts from public, anon, authenticated;
+grant select on public.v_pending_program_drafts to authenticated;
+
+-- 2. tenants: the guard listed the columns a coach may NOT change, so columns added later
+--    (trial_ends_at, comp_reason, invite_*) were open and a coach could extend their own trial.
+--    The app never writes this table from the browser, so nothing is allowed but updated_at.
+--    A column added in future is refused until someone allows it here.
+create or replace function public.tenants_guard_commercial_update()
+returns trigger
+language plpgsql
+set search_path to 'public'
+as $$
+declare
+  allowed constant text[] := array['updated_at'];
+  blocked text[];
+begin
+  -- service_role and SECURITY DEFINER bodies (owner) pass straight through.
+  if current_user not in ('authenticated', 'anon') then
+    return new;
+  end if;
+  select array_agg(n.key order by n.key) into blocked
+    from jsonb_each(to_jsonb(new)) n
+    join jsonb_each(to_jsonb(old)) o on o.key = n.key
+   where n.value is distinct from o.value and not (n.key = any (allowed));
+  if blocked is not null then
+    raise exception 'tenants: column(s) % are billing-controlled and cannot be changed from the app',
+      array_to_string(blocked, ', ')
+      using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+--    Members only need these columns. Stripe ids, the license session and the invite token
+--    were readable by every client of the tenant. Same list for anon, which row security gives
+--    no rows. A column added later is unreadable from the app until it is granted here.
+revoke select on public.tenants from public, anon, authenticated;
+grant select (id, coach_user_id, slug, plan, status, created_at, updated_at,
+              subscription_status, trial_ends_at)
+  on public.tenants to anon, authenticated;
+
+-- 3. clients: same change, from a list of blocked columns to a list of allowed ones. A client
+--    could rewrite their opt-out stamp, their check-in schedule, where they came from and the
+--    checkout they are matched to, or swap the phone number under a "verified" stamp.
+create or replace function public.clients_guard_self_update()
+returns trigger
+language plpgsql
+set search_path to 'public'
+as $$
+declare
+  allowed constant text[] := array[
+    'display_name', 'updated_at', 'welcome_seen',
+    'notif_enabled', 'notif_channels', 'push_subscription',
+    'age', 'sex', 'height_cm', 'height_in', 'weight_kg', 'weight_lb',
+    'goal_weight_kg', 'goal_weight_lb', 'body_fat_pct', 'activity_level', 'unit_pref'];
+  blocked text[];
+begin
+  -- service_role, and SECURITY DEFINER bodies owned by postgres (the claim path, intake).
+  if current_user not in ('authenticated', 'anon') then
+    return new;
+  end if;
+  -- The coach owns every client record in their tenant; clients_coach_all scopes the rows.
+  if public.current_app_role() = 'coach' then
+    return new;
+  end if;
+
+  select array_agg(n.key order by n.key) into blocked
+    from jsonb_each(to_jsonb(new)) n
+    join jsonb_each(to_jsonb(old)) o on o.key = n.key
+   where n.value is distinct from o.value and not (n.key = any (allowed));
+  if blocked is not null then
+    -- 42501 = insufficient_privilege; PostgREST surfaces this as HTTP 403.
+    raise exception 'clients: column(s) % are coach-controlled and cannot be changed by a client',
+      array_to_string(blocked, ', ')
+      using errcode = '42501';
+  end if;
+
+  -- Turning texts ON needs the recorded consent path. A stale app tab may still send
+  -- sms: true while saving a push setting, so keep the stored value instead of failing.
+  if coalesce(new.notif_channels->>'sms', 'false') = 'true'
+     and coalesce(old.notif_channels->>'sms', 'false') <> 'true' then
+    new.notif_channels := jsonb_set(new.notif_channels, '{sms}', 'false'::jsonb);
+  end if;
+  return new;
+end;
+$$;
+
+-- 4. A row's client must belong to the row's tenant. The coach policies check only tenant_id,
+--    so a coach could write a message, program or meal plan that showed up for another
+--    coach's client, or read another coach's program by assigning it to their own client.
+create or replace function public.enforce_client_in_tenant()
+returns trigger
+language plpgsql
+security definer
+set search_path to 'public'
+as $$
+begin
+  if new.client_id is not null and not exists (
+    select 1 from public.clients c where c.id = new.client_id and c.tenant_id = new.tenant_id
+  ) then
+    raise exception '%: client is not in this tenant', tg_table_name using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function public.enforce_program_in_tenant()
+returns trigger
+language plpgsql
+security definer
+set search_path to 'public'
+as $$
+begin
+  if new.program_id is not null and not exists (
+    select 1 from public.programs p where p.id = new.program_id and p.tenant_id = new.tenant_id
+  ) then
+    raise exception '%: program is not in this tenant', tg_table_name using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+do $attach$
+declare r record;
+begin
+  -- message_reads is the reader's own bookmark and never shown to anyone else.
+  for r in
+    select c.oid::regclass as rel
+      from pg_class c
+     where c.relnamespace = 'public'::regnamespace and c.relkind = 'r'
+       and c.relname not in ('clients', 'message_reads')
+       and (select count(*) from pg_attribute a
+             where a.attrelid = c.oid and a.attname in ('tenant_id', 'client_id')
+               and not a.attisdropped) = 2
+  loop
+    execute format('drop trigger if exists trg_client_in_tenant on %s', r.rel);
+    execute format('create trigger trg_client_in_tenant before insert or update of tenant_id, client_id
+                    on %s for each row execute function public.enforce_client_in_tenant()', r.rel);
+  end loop;
+end
+$attach$;
+
+drop trigger if exists trg_program_in_tenant on public.assignments;
+create trigger trg_program_in_tenant before insert or update of tenant_id, program_id
+  on public.assignments for each row execute function public.enforce_program_in_tenant();
+
+-- 5. File paths. The server signs these paths with full rights, so a row naming someone
+--    else's file handed out a working link to it. A path must sit in its own folder.
+create or replace function public.path_in_folder(p_path text, p_folder text)
+returns boolean
+language sql
+immutable
+set search_path to 'public'
+as $$
+  select p_path is not null
+     and left(p_path, length(p_folder) + 1) = p_folder || '/'
+     and p_path !~ '(^|/)\.\.?(/|$)' and p_path !~ '[\\%]';
+$$;
+
+create or replace function public.enforce_file_path()
+returns trigger
+language plpgsql
+set search_path to 'public'
+as $$
+declare
+  bad boolean := false;
+begin
+  if tg_table_name = 'progress_photos' then
+    bad := not public.path_in_folder(new.photo_url, new.tenant_id || '/' || new.client_id);
+  elsif tg_table_name = 'client_documents' then
+    bad := not public.path_in_folder(new.storage_path, new.tenant_id || '/' || new.client_id);
+  elsif tg_table_name = 'brief_slides' then
+    bad := not public.path_in_folder(new.image_path, new.tenant_id::text);
+  elsif tg_table_name = 'checkins' then
+    if new.photo_urls is null or jsonb_typeof(new.photo_urls) = 'null' then return new; end if;
+    if jsonb_typeof(new.photo_urls) <> 'array' then bad := true;
+    else
+      select coalesce(bool_or(not coalesce(public.path_in_folder(
+               case when jsonb_typeof(e) = 'object' then e->>'url' else e #>> '{}' end,
+               new.tenant_id || '/' || new.client_id), false)), false)
+        into bad from jsonb_array_elements(new.photo_urls) e;
+    end if;
+  end if;
+  if coalesce(bad, true) then
+    raise exception '%: file path is outside this record''s own folder', tg_table_name using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_file_path on public.progress_photos;
+create trigger trg_file_path before insert or update of tenant_id, client_id, photo_url
+  on public.progress_photos for each row execute function public.enforce_file_path();
+drop trigger if exists trg_file_path on public.client_documents;
+create trigger trg_file_path before insert or update of tenant_id, client_id, storage_path
+  on public.client_documents for each row execute function public.enforce_file_path();
+drop trigger if exists trg_file_path on public.brief_slides;
+create trigger trg_file_path before insert or update of tenant_id, image_path
+  on public.brief_slides for each row execute function public.enforce_file_path();
+drop trigger if exists trg_file_path on public.checkins;
+create trigger trg_file_path before insert or update of tenant_id, client_id, photo_urls
+  on public.checkins for each row execute function public.enforce_file_path();
+
+-- The trigger runs as the person saving the row, so they must be able to call the check.
+grant execute on function public.path_in_folder(text, text) to anon, authenticated, service_role;
+
+-- 6. A client could record someone else (their coach) as the maker of a connector token.
+drop policy if exists ct_client_insert on public.connector_tokens;
+create policy ct_client_insert on public.connector_tokens for insert
+  with check (
+    kind = 'client' and created_by = auth.uid()
+    and client_id = public.current_client_id() and tenant_id = public.current_tenant_id()
+    and (scope = 'read'
+      or (scope = 'comms' and not exists (select 1 from public.tenant_config c
+            where c.tenant_id = public.current_tenant_id() and c.mode = 'self_serve'))
+      or (scope = 'owner' and exists (select 1 from public.tenant_config c
+            where c.tenant_id = public.current_tenant_id() and c.mode = 'self_serve'))));
+
+-- 7. Coaches read challenge runs; the server writes them. A coach who could insert a run for
+--    any login id could read that person's email back through challenge_runs_for_coach().
+drop policy if exists cruns_coach_all on public.challenge_runs;
+drop policy if exists cruns_coach_read on public.challenge_runs;
+create policy cruns_coach_read on public.challenge_runs for select
+  using (tenant_id = public.current_tenant_id() and public.current_app_role() = 'coach');
+
+-- 8. Left over from a retired public form: anon could insert intake rows into one fixed
+--    tenant id. The intake form goes through the intake-submit function.
+drop policy if exists intake_submissions_ingress_insert on public.intake_submissions;
+drop policy if exists client_allergies_ingress_insert on public.client_allergies;
+drop policy if exists client_dietary_ingress_insert on public.client_dietary_restrictions;
+
+-- 9. Phone check: the caller supplied the hash of the code they would then "confirm", so any
+--    number could be marked verified and opted in to texts. Nothing in the app calls these.
+--    Before texting is switched on, a server function must make the code and send it.
+revoke execute on function public.request_phone_otp(text, text) from public, anon, authenticated;
+revoke execute on function public.verify_phone_otp(text, text) from public, anon, authenticated;
+revoke execute on function public.record_consent(public.consent_event_type, public.notif_channel, text, text, jsonb, jsonb, text, text)
+  from public, anon, authenticated;
+
+revoke execute on function public.enforce_client_in_tenant() from public, anon, authenticated;
+revoke execute on function public.enforce_program_in_tenant() from public, anon, authenticated;
+revoke execute on function public.enforce_file_path() from public, anon, authenticated;
+
+-- 10. A coach could put any login id on one of their client records, so that person's sign-in opened
+--     the coach's workspace. Joining a login to a record is done by the claim and invite functions
+--     (SECURITY DEFINER) and the server, never by a plain write. Taking a login off stays possible.
+create or replace function public.refuse_login_link_from_app()
+returns trigger
+language plpgsql
+set search_path to 'public'
+as $$
+begin
+  if current_user in ('authenticated', 'anon') and new.client_user_id is not null
+     and (tg_op = 'INSERT' or new.client_user_id is distinct from old.client_user_id) then
+    raise exception 'clients: a login is joined to a record by its invite, not from the app' using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+revoke execute on function public.refuse_login_link_from_app() from public, anon, authenticated;
+drop trigger if exists trg_refuse_login_link_from_app on public.clients;
+create trigger trg_refuse_login_link_from_app before insert or update of client_user_id
+  on public.clients for each row execute function public.refuse_login_link_from_app();
+
+reset search_path;
+reset check_function_bodies;
+reset client_min_messages;
+reset row_security;
+
+-- ===== migration 20261228160000_health_answer_guard.sql =====
+-- The database keeps a record of every change to a health answer, and refuses a server-side caller
+-- (an AI connection, an import, any edge function) that takes one away from a submitted health screen.
+-- The connector has the same rule (supabase/functions/_shared/healthGuard.ts); this is one layer down,
+-- for every caller. Test: supabase/tests/health_answer_guard.test.sql. It changes no existing row.
+--
+-- Who may still take an answer away: a signed-in person in the app (recorded), and the client filling in a
+-- health form (a pending form turning submitted is a new screen, not an edit). The database can't tell who
+-- filled that form in: the connector's own rule is what stops an AI there. SQL run by hand as the database
+-- owner is recorded and not refused.
+
+create table public.health_answer_changes (
+  id         uuid primary key default gen_random_uuid(),
+  tenant_id  uuid not null references public.tenants(id) on delete cascade,
+  client_id  uuid not null references public.clients(id) on delete cascade,
+  intake_id  uuid not null, -- no foreign key: the record outlives the form
+  action     text not null check (action in ('insert', 'update', 'delete')),
+  actor_role text not null, -- authenticated, service_role, or the database login
+  actor_user uuid,          -- the signed-in person, when there is one
+  changed_at timestamptz not null default now(),
+  before     jsonb,
+  after      jsonb
+);
+create index health_answer_changes_client on public.health_answer_changes (client_id, changed_at desc);
+alter table public.health_answer_changes enable row level security;
+revoke all on public.health_answer_changes from public, anon, authenticated, service_role;
+grant select on public.health_answer_changes to authenticated, service_role;
+create policy hac_coach_read on public.health_answer_changes for select to authenticated
+  using (tenant_id = public.current_tenant_id() and public.current_app_role() = 'coach');
+
+-- The health part of a form. Same questions as PARQ_FIELDS in supabase/functions/mcp/intakeView.ts.
+create function public.health_answers_of(p_answers jsonb, p_flags jsonb) returns jsonb
+language sql immutable set search_path = public as $fn$
+  select coalesce((select jsonb_object_agg(e.key, e.value)
+                     from jsonb_each(case when jsonb_typeof(p_answers) = 'object' then p_answers else '{}'::jsonb end) e
+                    where e.key in ('parq_heart_condition', 'parq_chest_pain', 'parq_dizziness', 'parq_bone_joint',
+                                    'parq_bp_meds', 'parq_other_reason', 'pregnant', 'eating_disorder_history', 'medications')), '{}'::jsonb)
+         || jsonb_build_object('health_flags', p_flags) $fn$;
+revoke all on function public.health_answers_of(jsonb, jsonb) from public, anon, authenticated, service_role;
+
+-- True when p_after no longer says something p_before says: a yes, a flag, or the words of a medication note.
+create function public.health_answer_lost(p_before jsonb, p_after jsonb) returns boolean
+language plpgsql immutable set search_path = public as $fn$
+declare k text; v jsonb;
+  f0 jsonb := p_before->'health_flags'; f1 jsonb := coalesce(p_after->'health_flags', 'null');
+  m0 text := lower(btrim(regexp_replace(coalesce(p_before->>'medications', ''), '\s+', ' ', 'g')));
+  m1 text := lower(btrim(regexp_replace(coalesce(p_after->>'medications', ''), '\s+', ' ', 'g')));
+begin
+  -- a plain "none" is not a medication: same words as MEDICATIONS_NONE_WORDS in supabase/functions/_shared/parq.ts
+  if regexp_replace(m0, '[\s.,;:!?''"()]+', '', 'g') in ('none', 'no', 'n/a', 'na', 'nil', 'nothing', '-') then m0 := ''; end if;
+  -- it may grow at its end only, after a space, comma or semicolon: "10" to "100" is a different answer
+  if m0 <> '' and (jsonb_typeof(p_after->'medications') is distinct from 'string' or left(m1, length(m0)) <> m0
+                   or substr(m1, length(m0) + 1) !~ '^($|[ ,;])') then return true; end if;
+  for k, v in select * from jsonb_each(p_before - 'health_flags' - 'medications') loop
+    if v not in ('false', 'null', '""', '0') and coalesce(p_after->k, 'null') in ('false', 'null', '""', '0') then return true; end if;
+  end loop;
+  -- The mark intake-submit puts on an AI's form until it has been checked (NOT_CHECKED in healthGuard.ts)
+  -- is not a health answer, and is the only flag the server may take off.
+  if jsonb_typeof(f0) = 'array' then f0 := f0 - 'health_screen_not_checked'; end if;
+  -- Flags nobody can read are never tidied away by a machine.
+  if jsonb_typeof(f0) <> 'array' or jsonb_typeof(f1) <> 'array' then return f0 is distinct from f1; end if;
+  return not f1 @> f0;
+end $fn$;
+revoke all on function public.health_answer_lost(jsonb, jsonb) from public, anon, authenticated, service_role;
+
+create function public.guard_health_answers() returns trigger
+language plpgsql security definer set search_path = public as $fn$
+declare
+  r       public.intake_forms := case when tg_op = 'DELETE' then old else new end;
+  v_role  text := coalesce(nullif(auth.role(), ''), session_user);
+  v_was   jsonb; -- what this form said, once it was submitted
+  v_file  jsonb; -- what this change is measured against
+  v_now   jsonb;
+begin
+  if tg_op <> 'INSERT' and old.status = 'submitted' then v_was := health_answers_of(old.answers, old.health_flags); end if;
+  if tg_op <> 'DELETE' and new.status = 'submitted' then v_now := health_answers_of(new.answers, new.health_flags); end if;
+  if v_was is not distinct from v_now
+     and (tg_op <> 'UPDATE' or (new.client_id, new.tenant_id, new.submitted_at, new.created_at) is not distinct from (old.client_id, old.tenant_id, old.submitted_at, old.created_at)) then return null; end if;
+
+  v_file := v_was;
+  -- A newly submitted form becomes the latest screen, so it is recorded against the one it replaces.
+  if v_was is null then
+    select health_answers_of(f.answers, f.health_flags) into v_file from public.intake_forms f
+     where f.client_id = new.client_id and f.tenant_id = new.tenant_id and f.status = 'submitted' and f.id <> new.id
+     order by f.submitted_at desc nulls last, f.created_at desc limit 1;
+  end if;
+
+  -- A pending form turning submitted is the client's own answer and may say no. One written straight in as
+  -- submitted never passed through the client's hands, so it may not.
+  if auth.uid() is null and v_role = 'service_role' and v_file is not null and (tg_op = 'INSERT' or v_was is not null)
+     and (health_answer_lost(v_file, coalesce(v_now, '{}'::jsonb))
+          -- The latest screen is the one that counts. Moving any screen, a clear one too, to another person or
+          -- date can put a clear one on top of a yes.
+          or (tg_op = 'UPDATE' and (new.client_id, new.tenant_id, new.submitted_at, new.created_at) is distinct from (old.client_id, old.tenant_id, old.submitted_at, old.created_at))) then
+    raise exception 'A health answer can be added here, never taken away. The client answers again in the app, or the coach reviews it in the app.'
+      using errcode = '42501', hint = 'health_answer_kept';
+  end if;
+
+  insert into public.health_answer_changes (tenant_id, client_id, intake_id, action, actor_role, actor_user, before, after)
+  values (r.tenant_id, r.client_id, r.id, lower(tg_op), v_role, auth.uid(), v_file, v_now);
+  return null;
+end $fn$;
+revoke all on function public.guard_health_answers() from public, anon, authenticated, service_role;
+-- Emptying the table in one go would skip the trigger. Nothing in the app does it.
+revoke truncate on public.intake_forms from anon, authenticated, service_role;
+create trigger trg_guard_health_answers after insert or update or delete on public.intake_forms
+  for each row execute function public.guard_health_answers();
+
+reset search_path;
+reset check_function_bodies;
+reset client_min_messages;
+reset row_security;
+
 -- ===== seed.sql =====
 -- Reference vocabulary for intake parsing and meal-library filtering.
 -- Generic data, no client or coach content. Safe to re-run (on conflict do nothing).
@@ -17603,7 +17995,9 @@ insert into supabase_migrations.schema_migrations (version, name) values
   ('20261112200000', 'workout_logs_cardio_fields'),
   ('20261113040000', 'health_screen_review'),
   ('20261114120000', 'health_screen_attestations'),
-  ('20261114130000', 'system_signup')
+  ('20261114130000', 'system_signup'),
+  ('20261228150000', 'close_access_gaps'),
+  ('20261228160000', 'health_answer_guard')
 on conflict (version) do nothing;
 
 -- Put the project's own default grants back (see "API grants" at the top). Tables and

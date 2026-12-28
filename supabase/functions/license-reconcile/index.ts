@@ -33,7 +33,7 @@
 import Stripe from "npm:stripe@17";
 import { admin, json, STRIPE_KEY } from "../_shared/challenge.ts";
 import {
-  accessFor, GRACE_DAYS, graceNotice, resolveGraceStage, resolvedNotice,
+  accessFor, graceClockIsSpent, graceNotice, graceSuspendAt, nextGraceStage, resolvedNotice,
   TRIAL_DAYS, trialWarningNotice, trialEndedNotice,
 } from "./grace.ts";
 
@@ -200,15 +200,20 @@ Deno.serve(async (req) => {
         .select().single();
       if (ins.error) { failures.push({ slug: t.slug, stage: "grace_insert", error: ins.error.message }); return; }
       graceRow = ins.data;
+    } else if (graceClockIsSpent(graceRow.stage, t.status)) {
+      const again = await db.from("tenant_payment_grace")
+        .update({ bad_status_since: new Date().toISOString(), stage: 0, last_notice_at: null })
+        .eq("tenant_id", t.id).select().single();
+      if (again.error) { failures.push({ slug: t.slug, stage: "grace_restart", error: again.error.message }); return; }
+      graceRow = again.data;
     }
 
-    const daysSinceBad = (Date.now() - new Date(graceRow.bad_status_since).getTime()) / 86400000;
-    const target = resolveGraceStage(daysSinceBad, graceRow.stage);
+    const now = Date.now();
+    const daysSinceBad = (now - new Date(graceRow.bad_status_since).getTime()) / 86400000;
+    const target = nextGraceStage(graceRow, now);
 
     if (target > graceRow.stage) {
-      const suspendDate = new Date(
-        new Date(graceRow.bad_status_since).getTime() + GRACE_DAYS.suspend * 86400000,
-      ).toDateString();
+      const suspendDate = graceSuspendAt(graceRow.bad_status_since, target, now).toDateString();
       const notice = graceNotice(target, { slug: t.slug, suspendDate, reason });
       try {
         const coachEmail = await getCoachEmail(db, t.coach_user_id);
@@ -218,9 +223,10 @@ Deno.serve(async (req) => {
           if (upErr) throw upErr;
           changed.push({ slug: t.slug, from: t.status, to: "suspended", stripe_status: stripeStatus, reason });
         }
-        await db.from("tenant_payment_grace")
-          .update({ stage: target, last_notice_at: new Date().toISOString() })
+        const { error: stErr } = await db.from("tenant_payment_grace")
+          .update({ stage: target, last_notice_at: new Date(now).toISOString() }) // the moment the printed date was worked out
           .eq("tenant_id", t.id);
+        if (stErr) throw stErr; // the same notice goes out again next run: repeated beats skipped
         noticesSent.push({ slug: t.slug, stage: target, days_since_bad: Math.floor(daysSinceBad), reason });
       } catch (e) {
         noticeFailures.push({ slug: t.slug, stage: target, error: (e as Error).message, reason });
@@ -370,7 +376,9 @@ Deno.serve(async (req) => {
 });
 
 async function getCoachEmail(db: ReturnType<typeof admin>, coachUserId: string | null): Promise<string> {
-  if (!coachUserId) return "";
-  const { data } = await db.auth.admin.getUserById(coachUserId);
-  return data?.user?.email ?? "";
+  if (!coachUserId) return ""; // nobody has claimed this account, so there is no coach to notify
+  const { data, error } = await db.auth.admin.getUserById(coachUserId);
+  // Not "": the notice would go to the ops inbox alone and count as the coach's notice.
+  if (error || !data?.user?.email) throw new Error("coach email not found: " + (error?.message ?? "no address on the account"));
+  return data.user.email;
 }

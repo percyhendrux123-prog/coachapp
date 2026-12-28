@@ -17,8 +17,15 @@
 //   - The OAuth access_token we vend IS that same connector token — so the
 //     Supabase mcp function's existing authenticate() works with no change,
 //     and access is exactly what that token already grants. No new privilege.
-//   - PKCE (S256) is required; auth codes are single-use, 5-min TTL, stored
-//     server-side (oauth_codes) and deleted on exchange.
+//   - PKCE (S256) is required; auth codes are single-use with a 5-min TTL. The table
+//     (oauth_codes) holds only a hash of the code and the token sealed with the code
+//     itself, so reading the table yields nothing usable. Exchange deletes and reads the
+//     row in one statement, so two requests cannot both spend a code.
+//   - A code is only ever sent to a known AI app or the person's own computer
+//     (netlify/lib/oauthRedirects.mjs), and the page names the destination.
+//   - Nothing about an email address (does it have an account, which app, which choices) is
+//     shown until the emailed code has been entered.
+import { redirectAllowed, redirectLabel } from "../lib/oauthRedirects.mjs";
 
 // Fallbacks let a one-click deploy work with only the VITE_ values set: URL is the
 // site address Netlify provides to functions at runtime.
@@ -93,6 +100,11 @@ function isSafeToRetry(bodyText) {
 }
 const RESOURCE_METADATA = `${ISSUER}/.well-known/oauth-protected-resource`;
 const CODE_TTL_MS = 5 * 60 * 1000;
+const TICKET_TTL_MS = 10 * 60 * 1000;
+// Every "send me a code" answer takes at least this long, so a fast answer does not mean
+// "no such account".
+const SEND_FLOOR_MS = Number(process.env.OAUTH_SEND_FLOOR_MS ?? 1500);
+const EXTRA_REDIRECTS = process.env.MCP_REDIRECT_URIS || "";
 const TOKEN_TTL_SECONDS = 60 * 60;
 
 const CORS = {
@@ -119,6 +131,30 @@ async function pkceChallenge(verifier) { return b64url(await sha256(enc(verifier
 function randToken() {
   const u = new Uint8Array(32); crypto.getRandomValues(u); return b64url(u);
 }
+
+// AES-GCM with a key derived from `secret`. Used for the token parked beside an auth code
+// (secret = the server key plus the code, which is never stored) and for the signed-in step of the connect page.
+async function sealKey(secret) {
+  return crypto.subtle.importKey("raw", await sha256(enc(secret)), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+export async function seal(secret, text) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await sealKey(secret), enc(text)));
+  const out = new Uint8Array(12 + ct.length);
+  out.set(iv, 0); out.set(ct, 12);
+  return b64url(out);
+}
+export async function unseal(secret, blob) {
+  const data = Uint8Array.from(atob(String(blob).replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: data.slice(0, 12) }, await sealKey(secret), data.slice(12));
+  return new TextDecoder().decode(pt);
+}
+const ticketSecret = () => `${SERVICE_KEY}|connect-ticket-v1`;
+// The row holds sha256(code) to be found by, so the key must not be derived from the code alone:
+// sealKey hashes its secret, and the two would be the same bytes. The server's own key goes in too.
+export const parkedTokenSecret = (code) => `${SERVICE_KEY}|parked-token-v1|${code}`;
+// Everything that names the connection being approved. A ticket is good for this one only.
+const requestOf = (form) => JSON.stringify(OAUTH_FIELDS.map((k) => form.get(k) || ""));
 
 // --- Supabase REST (service role) -------------------------------------------
 async function sb(path, opts = {}) {
@@ -189,7 +225,21 @@ function hiddenFields(q) {
 function page(title, inner) {
   return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(title)}</title><style>${CSS}</style><body>${inner}</body>`,
-    { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+    { status: 200, headers: {
+      "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+      // No other site may put this page in a frame and borrow the person's taps.
+      "X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'",
+      "Referrer-Policy": "no-referrer",
+    } });
+}
+function destination(q) {
+  return `<p class="muted">You are giving access to <b>${escapeHtml(redirectLabel(q.get("redirect_uri") || ""))}</b>. Only continue if you started this from that app yourself.</p>`;
+}
+function refusedPage(uri) {
+  console.warn("mcp-oauth: refused an address not on the list:", redirectLabel(uri || ""));
+  return page("Connect your AI", `<h1>This link can't be used</h1>
+<p class="muted">It would send your access to <b>${escapeHtml(redirectLabel(uri || ""))}</b>, which is not on this app's list of AI apps. Nothing was shared.</p>
+<p class="muted">If someone sent you this link, ignore it. If you started from an AI app you trust, ask whoever runs this coaching app to add its callback address (setting: MCP_REDIRECT_URIS).</p>`);
 }
 function pasteFallback(q, errorMsg = "") {
   return `<details${errorMsg ? " open" : ""}><summary>Have a connector code from the app? Paste it here.</summary>
@@ -202,34 +252,45 @@ ${errorMsg ? `<p class="err">${escapeHtml(errorMsg)}</p>` : ""}
 function emailForm(q, errorMsg = "", pasteError = "") {
   return page("Connect your AI", `<h1>Connect your AI</h1>
 <p class="muted">Enter the email you use for the app. We email you a code. No password, no token to copy.</p>
+${destination(q)}
 ${errorMsg ? `<p class="err">${escapeHtml(errorMsg)}</p>` : ""}
 <form method="POST" action="/oauth/authorize">${hiddenFields(q)}<input type="hidden" name="step" value="send">
 <input name="email" type="email" inputmode="email" autocomplete="email" autofocus placeholder="you@example.com" value="${escapeHtml(q.get("email") || "")}">
 <button>Send code</button></form>${pasteFallback(q, pasteError)}`);
 }
 
-// Step 2 — code + what the AI may do. `accounts` = client rows found for the email.
-function codeForm(q, email, accounts, errorMsg = "") {
+// Step 2 — the code. The same page for every address, known or not.
+function codeForm(q, email, errorMsg = "") {
+  return page("Connect your AI", `<h1>Check your email</h1>
+<p class="muted">If <b>${escapeHtml(email)}</b> has an account here, a code is on its way. Enter it below.</p>
+${errorMsg ? `<p class="err">${escapeHtml(errorMsg)}</p>` : ""}
+<form method="POST" action="/oauth/authorize">${hiddenFields(q)}<input type="hidden" name="step" value="verify"><input type="hidden" name="email" value="${escapeHtml(email)}">
+<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="10" autofocus placeholder="Code from your email">
+<button>Continue</button></form>
+<p class="muted" style="margin-top:14px">No email after a minute? Check the address, and sign in to the app once with it before connecting an AI.</p>
+<form method="POST" action="/oauth/authorize" style="margin-top:8px">${hiddenFields(q)}<input type="hidden" name="step" value="send"><input type="hidden" name="email" value="${escapeHtml(email)}"><button class="secondary">Send a new code</button></form>`);
+}
+
+// Step 3 — what the AI may do. Only reached with a correct code; `ticket` carries that fact.
+function choiceForm(q, ticket, accounts, errorMsg = "") {
   const multi = accounts.length > 1;
   const cards = accounts.map((a, i) => scopeOptionsFor(a.mode).map((o) => `
 <label class="card"><input type="radio" name="choice" value="${escapeHtml(a.client_id)}:${o.value}"${i === 0 && o.value === "read" ? " checked" : ""}>
 <b>${escapeHtml(o.label)}${multi ? ` — ${escapeHtml(a.app_name)}` : ""}</b><span>${escapeHtml(o.detail)}</span></label>`).join("")).join("");
-  return page("Connect your AI", `<h1>Check your email</h1>
-<p class="muted">Code sent to <b>${escapeHtml(email)}</b>. Enter it below, choose what your AI may do, and you are connected.</p>
+  return page("Connect your AI", `<h1>What may your AI do?</h1>
+${destination(q)}
 ${errorMsg ? `<p class="err">${escapeHtml(errorMsg)}</p>` : ""}
-<form method="POST" action="/oauth/authorize">${hiddenFields(q)}<input type="hidden" name="step" value="verify"><input type="hidden" name="email" value="${escapeHtml(email)}">
-<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="10" autofocus placeholder="Code from your email">
+<form method="POST" action="/oauth/authorize">${hiddenFields(q)}<input type="hidden" name="step" value="choose"><input type="hidden" name="ticket" value="${escapeHtml(ticket)}">
 ${cards}
-<button>Connect</button></form>
-<form method="POST" action="/oauth/authorize" style="margin-top:8px">${hiddenFields(q)}<input type="hidden" name="step" value="send"><input type="hidden" name="email" value="${escapeHtml(email)}"><button class="secondary">Send a new code</button></form>`);
+<button>Connect</button></form>`);
 }
 
-// Client rows for an email, each with its tenant's mode and app name. Service role.
-async function accountsForEmail(email) {
-  const r = await sb(`clients?select=id,tenant_id,client_user_id,status&email=eq.${encodeURIComponent(email)}&status=neq.archived`);
-  const rows = r.ok ? await r.json() : [];
+// The signed-in person's own client rows, looked up by login id, never by a typed email.
+async function accountsForUser(userId) {
+  const r = await sb(`clients?select=id,tenant_id,client_user_id,status&client_user_id=eq.${encodeURIComponent(userId)}&status=neq.archived`);
+  if (!r.ok) throw new Error("account lookup failed");
   const out = [];
-  for (const c of rows) {
+  for (const c of await r.json()) {
     const t = await sb(`tenant_config?select=mode,app_name&tenant_id=eq.${c.tenant_id}&limit=1`);
     const cfg = t.ok ? (await t.json())[0] : null;
     out.push({ client_id: c.id, tenant_id: c.tenant_id, user_id: c.client_user_id, mode: cfg?.mode || "coached", app_name: cfg?.app_name || "Coaching app" });
@@ -272,15 +333,21 @@ async function issueCodeAndRedirect(form, connectorToken) {
   const redirect_uri = form.get("redirect_uri") || "";
   const code_challenge = form.get("code_challenge") || "";
   const state = form.get("state") || "";
+  // Checked by the caller too; this is the one place a code leaves, so it checks for itself.
+  if (!redirectAllowed(redirect_uri, EXTRA_REDIRECTS)) return refusedPage(redirect_uri);
   const code = randToken();
   const expires_at = new Date(Date.now() + CODE_TTL_MS).toISOString();
   // opportunistic sweep + insert
   await sb(`oauth_codes?expires_at=lt.${new Date().toISOString()}`, { method: "DELETE" }).catch(() => {});
   const ins = await sb("oauth_codes", {
     method: "POST", headers: { Prefer: "return=minimal" },
-    body: JSON.stringify({ code, connector_token: connectorToken, code_challenge, redirect_uri, expires_at }),
+    body: JSON.stringify({
+      code: await sha256hex(code), connector_token: await seal(parkedTokenSecret(code), connectorToken), code_challenge, redirect_uri, expires_at,
+    }),
   });
   if (!ins.ok) return json({ error: "server_error", detail: "could not persist auth code" }, 500);
+  // The row is gone in minutes; this line is the only lasting record of where a code went.
+  console.log("mcp-oauth: connection code issued to", redirectLabel(redirect_uri));
   const sep = redirect_uri.includes("?") ? "&" : "?";
   const loc = `${redirect_uri}${sep}code=${encodeURIComponent(code)}${state ? `&state=${encodeURIComponent(state)}` : ""}`;
   return new Response(null, { status: 302, headers: { Location: loc } });
@@ -290,7 +357,7 @@ function escapeHtml(s) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-export default async (req) => {
+export default async (req, context) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   const url = new URL(req.url);
   // Logical path comes from the _redirects ?fnpath hint (falls back to pathname).
@@ -303,26 +370,34 @@ export default async (req) => {
   if (p === "/oauth/register" && req.method === "POST") {
     let body = {};
     try { body = await req.json(); } catch { /* tolerate empty */ }
+    if (!body || typeof body !== "object") body = {};
+    const uris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+    if (uris.some((u) => !redirectAllowed(u, EXTRA_REDIRECTS)))
+      return json({ error: "invalid_redirect_uri", error_description: "callback address not on this server's list (setting: MCP_REDIRECT_URIS)" }, 400);
     return json({
       client_id: "coaching-mcp-" + randToken().slice(0, 16),
       token_endpoint_auth_method: "none",
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
-      redirect_uris: body.redirect_uris || [],
+      redirect_uris: uris,
       scope: "mcp offline_access",
     }, 201);
   }
 
   // --- Authorization endpoint ---
   if (p === "/oauth/authorize" && req.method === "GET") {
+    if (!redirectAllowed(url.searchParams.get("redirect_uri"), EXTRA_REDIRECTS)) return refusedPage(url.searchParams.get("redirect_uri"));
     return emailForm(url.searchParams);
   }
   if (p === "/oauth/authorize" && req.method === "POST") {
     const form = new URLSearchParams(await req.text());
     const step = form.get("step") || "paste";
+    if (form.get("redirect_uri") && !redirectAllowed(form.get("redirect_uri"), EXTRA_REDIRECTS)) return refusedPage(form.get("redirect_uri"));
     if (!form.get("redirect_uri") || !form.get("code_challenge")) {
       return emailForm(form, "This link is missing information your AI app should have sent. Start the connection again from your AI app's settings.");
     }
+    if ((form.get("code_challenge_method") || "S256") !== "S256")
+      return emailForm(form, "Your AI app asked for a sign-in method this page does not support (PKCE S256 is required).");
 
     // Paste path — unchanged behaviour: a valid, unrevoked connector code authorizes at its own level.
     if (step === "paste") {
@@ -333,36 +408,56 @@ export default async (req) => {
     }
 
     if (!SUPABASE_ANON_KEY) return json({ error: "server_misconfig", detail: "SUPABASE_ANON_KEY not set" }, 500);
+
+    if (step === "choose") {
+      let t = null;
+      try { t = JSON.parse(await unseal(ticketSecret(), form.get("ticket") || "")); } catch { /* handled below */ }
+      // The ticket is tied to this exact connection request, so it cannot be moved to another.
+      if (!t || !(t.e > Date.now()) || t.q !== requestOf(form))
+        return emailForm(form, "That took too long. Enter your email to get a new code.");
+      const accounts = await accountsForUser(t.u);
+      const [chosenClient, scope] = String(form.get("choice") || "").split(":");
+      const account = accounts.find((a) => a.client_id === chosenClient);
+      if (!account || !scopeAllowed(account.mode, scope)) return choiceForm(form, form.get("ticket"), accounts, "Choose what your AI may do.");
+      let token;
+      try {
+        token = await mintClientToken({ tenant_id: account.tenant_id, client_id: account.client_id, user_id: t.u, scope,
+          label: `My AI (${scope === "read" ? "read-only" : scope === "owner" ? "full control" : "read + relay"}, signed in)` });
+      } catch (e) {
+        console.error("mcp-oauth: token not created:", e.message);
+        return choiceForm(form, form.get("ticket"), accounts, "Could not create the connection. Try again, or ask whoever runs this app.");
+      }
+      return issueCodeAndRedirect(form, token);
+    }
+
     const email = normalizeEmail(form.get("email"));
     if (!EMAIL_RE.test(email)) return emailForm(form, "Enter the email you use for the app.");
 
     if (step === "send") {
-      const accounts = await accountsForEmail(email);
-      if (accounts.length === 0) return emailForm(form, "No client account uses that email. Check the address, or paste a connector code below.");
-      if (accounts.every((a) => !a.user_id)) return emailForm(form, "Sign in to the app once with this email first, then come back and connect.");
-      if (!(await sendOtp(email))) return emailForm(form, "Could not send a code right now. Wait a minute and try again.");
-      return codeForm(form, email, accounts.filter((a) => a.user_id));
+      // Same page and same minimum wait whether or not the address has an account. The
+      // reason a send failed goes to the log, because it can itself give the answer away.
+      const sent = sendOtp(email).then((ok) => { if (!ok) console.warn("mcp-oauth: sign-in code not sent (unknown address, rate limit or mail fault)"); })
+        .catch((e) => console.error("mcp-oauth: sign-in code request failed:", e.message));
+      const floor = new Promise((r) => setTimeout(r, SEND_FLOOR_MS));
+      // Netlify finishes the send after the answer, so a slow mail server doesn't show either.
+      if (typeof context?.waitUntil === "function") { context.waitUntil(sent); await floor; }
+      else await Promise.all([sent, floor]);
+      return codeForm(form, email);
     }
 
     if (step === "verify") {
-      const accounts = (await accountsForEmail(email)).filter((a) => a.user_id);
-      if (accounts.length === 0) return emailForm(form, "No client account uses that email.");
       const code = otpCodeFrom(form.get("code"));
-      if (code.length < 6 || code.length > 10) return codeForm(form, email, accounts, "Enter the whole code from your email (6 to 10 digits).");
-      const [chosenClient, scope] = String(form.get("choice") || "").split(":");
-      const account = accounts.find((a) => a.client_id === chosenClient);
-      if (!account || !scopeAllowed(account.mode, scope)) return codeForm(form, email, accounts, "Choose what your AI may do.");
+      if (code.length < 6 || code.length > 10) return codeForm(form, email, "Enter the whole code from your email (6 to 10 digits).");
+      const floor = new Promise((r) => setTimeout(r, SEND_FLOOR_MS));
       const user = await verifyOtp(email, code);
-      if (!user) return codeForm(form, email, accounts, "That code didn't work. Codes expire quickly — send a new one if needed.");
-      if (user.id !== account.user_id) return emailForm(form, "This email is signed in to a different account than the one on file. Sign in to the app first, then connect.");
-      let token;
-      try {
-        token = await mintClientToken({ tenant_id: account.tenant_id, client_id: account.client_id, user_id: user.id, scope,
-          label: `My AI (${scope === "read" ? "read-only" : scope === "owner" ? "full control" : "read + relay"}, signed in)` });
-      } catch (e) {
-        return codeForm(form, email, accounts, `Could not create the connection: ${e.message}`);
-      }
-      return issueCodeAndRedirect(form, token);
+      if (!user) await floor; // a wrong code takes as long for a stranger's address as for a client's
+      if (!user) return codeForm(form, email, "That code didn't work. Codes expire quickly — send a new one if needed.");
+      const accounts = await accountsForUser(user.id);
+      if (!accounts.length) return emailForm(form, "You are signed in, but no client account is linked to this sign-in. Open the app once with this email first, then come back and connect.");
+      const ticket = await seal(ticketSecret(), JSON.stringify({
+        u: user.id, e: Date.now() + TICKET_TTL_MS, q: requestOf(form),
+      }));
+      return choiceForm(form, ticket, accounts);
     }
     return emailForm(form, "Start again from your AI app's settings.");
   }
@@ -392,23 +487,29 @@ export default async (req) => {
     const code = form.get("code") || "";
     const verifier = form.get("code_verifier") || "";
     const redirect_uri = form.get("redirect_uri") || "";
-    const r = await sb(`oauth_codes?select=*&code=eq.${encodeURIComponent(code)}&limit=1`);
-    const rows = r.ok ? await r.json() : [];
+    if (!code) return json({ error: "invalid_grant", detail: "unknown code" }, 400);
+    // Delete and read in one statement: single-use even for two requests at the same moment.
+    const r = await sb(`oauth_codes?select=*&code=eq.${await sha256hex(code)}`, {
+      method: "DELETE", headers: { Prefer: "return=representation" },
+    });
+    if (!r.ok) return json({ error: "server_error", detail: "could not check the code" }, 503);
+    const rows = await r.json();
     if (rows.length !== 1) return json({ error: "invalid_grant", detail: "unknown code" }, 400);
     const row = rows[0];
-    // single-use: delete now regardless of outcome
-    await sb(`oauth_codes?code=eq.${encodeURIComponent(code)}`, { method: "DELETE" }).catch(() => {});
     if (new Date(row.expires_at).getTime() < Date.now())
       return json({ error: "invalid_grant", detail: "code expired" }, 400);
     if (row.redirect_uri !== redirect_uri)
       return json({ error: "invalid_grant", detail: "redirect_uri mismatch" }, 400);
     if (!verifier || (await pkceChallenge(verifier)) !== row.code_challenge)
       return json({ error: "invalid_grant", detail: "PKCE verification failed" }, 400);
+    let connectorToken;
+    try { connectorToken = await unseal(parkedTokenSecret(code), row.connector_token); }
+    catch { return json({ error: "invalid_grant", detail: "unknown code" }, 400); }
     // Vend the connector token itself as the access token → Supabase mcp
     // authenticate() consumes it unchanged.
     return json({
-      access_token: row.connector_token,
-      refresh_token: row.connector_token,
+      access_token: connectorToken,
+      refresh_token: connectorToken,
       token_type: "Bearer",
       expires_in: TOKEN_TTL_SECONDS,
       scope: "mcp offline_access",

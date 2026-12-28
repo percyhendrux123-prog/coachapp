@@ -47,6 +47,13 @@ Platform
 - Trainerize export import
 - Scheduled jobs for onboarding reminders, license reconciliation and an owner digest
 
+## Which version this is
+
+This is the app as of 2026-11-14 plus the fixes in [CHANGELOG.md](CHANGELOG.md). The version we run
+has moved on since then. The difference that matters most: ours has a newer food-allergy check
+that covers ingredients, swaps and backup meals, and marks meals nobody has checked. It is not here
+yet. Read every plate yourself before giving it to a client with an allergy.
+
 ## What is not included
 
 - No content beyond a small sample pack. [starter-content/](starter-content/README.md) has three
@@ -189,7 +196,7 @@ before legacy keys can be disabled. Changing `VITE_SUPABASE_ANON_KEY` alone does
 6. Stripe (optional)
 
    Create your products and prices, set the `STRIPE_PRICE_*` and `STRIPE_PRODUCTS_*` secrets, and
-   point a webhook for `checkout.session.completed` at the `stripe-webhook` function. Any checkout
+   point a webhook for `checkout.session.completed` and `checkout.session.async_payment_succeeded` at the `stripe-webhook` function. Any checkout
    whose price is not configured refuses with a clear error instead of charging.
 
 ## Development
@@ -199,11 +206,33 @@ npm run lint
 npm run build
 npm test                 # Node tests (frontend, MCP contracts, OAuth function)
 npm run test:edge        # Deno tests for the edge functions (needs Deno)
+npm run test:db          # database tests on a throwaway local Postgres 17
 ```
 
-Database tests live in `supabase/tests/`. Each runs in one transaction and rolls back:
-`psql "$DATABASE_URL" -f supabase/tests/release_client.test.sql`. Run them against a local or
-branch database, not one with real clients in it.
+Database tests live in `supabase/tests/`. `npm run test:db` builds a throwaway database on a local
+Postgres 17 from every migration, runs them all and drops it. Never run them against a database with
+real clients in it. `access_rules.test.sql` is the one to extend when you add a table: it signs in
+as a coach, a client and a stranger and tries to reach other people's rows and files.
+
+## Known limits
+
+- **Knowing whether an email has an account.** This app's own pages answer the same either way, but
+  Supabase's public sign-in endpoint does not when sign-ups are closed, and it is outside this
+  code. Turning on CAPTCHA in Supabase (Authentication > Attack Protection) slows that down.
+- **An AI connection is only as safe as the AI app.** Whoever holds a connector token acts at its
+  level until it is revoked. Keep tokens read-only unless the AI must write; revoke on the AI tab.
+- **An AI's form and the client's, at the same moment.** If the client answers yes in the app while a plan
+  from their AI's form is already being published, the yes is kept and holds everything after it, but
+  that one plan may already be out.
+- **Paying again before the pause.** A coach who buys a new hosting subscription while the late-payment
+  notices are still running is told the app is live, but the new subscription is attached only after the
+  account pauses and they open the same confirmation link again.
+- **Refunds.** A license checkout that was paid and later refunded still reads as paid. Access ends
+  when its subscription does, so cancel the subscription when you refund.
+- **Files already named by older rows.** The file-path rule applies to rows written after
+  `20261228150000_close_access_gaps.sql`; the AI connector re-checks the path on every link it makes.
+- **Texting is not built.** `sms-inbound` records STOP, HELP and START; nothing sends texts, and the
+  phone-check functions are switched off until a server function makes and sends the code.
 
 ## Contributing
 

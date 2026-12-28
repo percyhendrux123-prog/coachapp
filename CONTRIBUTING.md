@@ -17,6 +17,7 @@ same license.
    npm run build
    npm test               # Node tests
    npm run test:edge      # Deno tests for supabase/functions (needs Deno)
+   npm run test:db        # database tests on a throwaway local Postgres 17
    ```
 
 5. **Open the pull request** with what changed, why, and how you checked it.

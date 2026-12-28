@@ -218,15 +218,15 @@
         "npm:autoprefixer@^10.4.20",
         "npm:eslint-plugin-react-hooks@7.1.1",
         "npm:eslint-plugin-react-refresh@0.5.4",
-        "npm:eslint@10.8.1",
+        "npm:eslint@10.17.0",
         "npm:globals@17.11.0",
         "npm:postcss@^8.4.47",
         "npm:react-dom@^18.3.1",
-        "npm:react-router-dom@7.18.2",
+        "npm:react-router-dom@7.18.8",
         "npm:react-test-renderer@^18.3.1",
         "npm:react@^18.3.1",
         "npm:tailwindcss@^3.4.14",
-        "npm:vite@8.2.1"
+        "npm:vite@8.4.6"
       ]
     }
   }

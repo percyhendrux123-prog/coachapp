@@ -84,11 +84,13 @@ Deno.serve(async (req) => {
       await db.from("health_clearance_builds").delete().eq("attestation_id", attestationId).is("draft_id", null);
     },
     build: async (intake, plan) => {
-      // The screen must still be the person's latest when the plan is published (review round 1).
-      const { data: latest } = await db.from("intake_forms").select("id")
+      // The screen must still be the person's latest, and say the same, when the plan is published.
+      const { data: latest } = await db.from("intake_forms").select("id, answers, health_flags")
         .eq("client_id", intake.client_id).eq("tenant_id", intake.tenant_id).eq("status", "submitted")
         .order("submitted_at", { ascending: false, nullsFirst: false }).order("created_at", { ascending: false }).limit(1);
-      if (latest?.[0]?.id !== intake.id) return { ok: false, error: "a newer health screen exists — open the app again" };
+      const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+      const flags = (f: unknown) => (Array.isArray(f) ? [...f].sort() : f);
+      if (latest?.[0]?.id !== intake.id || !same(latest[0].answers, intake.answers) || !same(flags(latest[0].health_flags), flags(plan.health_flags))) return { ok: false, error: "the health screen changed — open the app again" };
       const r = await buildSelfServe(db, intake, plan);
       if (!r.ok) return { ok: false, error: r.error };
       return { ok: true, built: { draft_id: r.draft_id, program_id: r.program_id, meal_plan_id: r.meal_plan_id, meal_plan_error: r.meal_plan_error } };

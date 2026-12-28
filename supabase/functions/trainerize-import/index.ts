@@ -15,7 +15,7 @@ import {
   isSchemaCompatible, mapClientRow,
   mapProgramStructure, programName, extractStructureTzId,
   mapCheckinRow, mapProgressWeightRow, mapArchiveSession, mapArchiveMeal,
-  buildPhotoPath, decodePhotoBase64, mapProgressPhotoRow,
+  buildPhotoPath, decodePhotoBase64, isSafeTrainerizeId, photoContentType, mapProgressPhotoRow,
   mapMessageRow, messageDedupKey, PHOTOS_BUCKET,
 } from "../_shared/trainerize.ts";
 
@@ -220,6 +220,7 @@ async function runImport(ctx: Ctx, payload: any, dryRun: boolean) {
   const photoUrls = new Set((existingPhotos ?? []).map((r: any) => r.photo_url));
   for (const ph of payload.progress_photos ?? []) {
     if (!ph.trainerize_id) { skipped.photos.push({ reason: "missing trainerize_id" }); continue; }
+    if (!isSafeTrainerizeId(ph.trainerize_id)) { skipped.photos.push({ trainerize_id: ph.trainerize_id, reason: "trainerize_id has characters that cannot go in a file name" }); continue; }
     if (!ph.checkin_date) { skipped.photos.push({ trainerize_id: ph.trainerize_id, reason: "missing checkin_date" }); continue; }
     const decoded = decodePhotoBase64(ph.data_base64);
     if (!decoded.ok) { skipped.photos.push({ trainerize_id: ph.trainerize_id, reason: decoded.reason }); continue; }
@@ -231,7 +232,7 @@ async function runImport(ctx: Ctx, payload: any, dryRun: boolean) {
     photoUrls.add(path);
     if (dryRun) { imported.photos += 1; continue; }
     const { error: upErr } = await db.storage.from(PHOTOS_BUCKET)
-      .upload(path, decoded.bytes, { contentType: ph.mime_type ?? "application/octet-stream", upsert: true });
+      .upload(path, decoded.bytes, { contentType: photoContentType(ph.mime_type), upsert: true });
     if (upErr) { skipped.photos.push({ trainerize_id: ph.trainerize_id, reason: "storage error: " + upErr.message }); continue; }
     const checkinId = ckByDate.get(ph.checkin_date) ?? null;
     if (!checkinId) warnings.push(`photo ${ph.trainerize_id}: no matching check-in for ${ph.checkin_date}; file stored, not linked`);

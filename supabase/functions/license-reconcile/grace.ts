@@ -31,6 +31,41 @@ export function resolveGraceStage(daysSinceBad: number, currentStage: number): n
   return Math.max(target, currentStage);
 }
 
+// A finished clock (stage 4 = suspended) on a tenant that is active again belongs to an
+// earlier lapse. Left alone, the stage can never rise again, so the tenant would never be
+// noticed or suspended a second time. Start over: day 0, first notice.
+export function graceClockIsSpent(stage: number, tenantStatus: string): boolean {
+  return stage >= 4 && tenantStatus === "active";
+}
+
+// Days that must pass after the notice before it. On a normal run these land on day 3, 7 and 10.
+const GAP_AFTER_LAST_NOTICE: Record<number, number> = { 2: 3, 3: 4, 4: 3 };
+// The wait after a notice counts calendar days (UTC), the same calendar the notice prints, so the
+// pause never comes on a date before the printed one. The ten days themselves stay exact hours.
+const dayOf = (t: number) => Math.floor(t / 86400000);
+
+// The one stage this run may move to: the next one, never further. resolveGraceStage alone jumps
+// to whatever the calendar says, so after a stretch of failed email or missed runs an account
+// went from no notice at all straight to suspended. Now every notice goes out, in order, with
+// its own waiting time after it, and suspension (4) can only follow the final notice (3).
+export function nextGraceStage(
+  row: { stage: number; bad_status_since: string; last_notice_at: string | null }, now: number,
+): number {
+  if (row.stage === 0) return 1;
+  const since = new Date(row.bad_status_since).getTime();
+  if (resolveGraceStage((now - since) / 86400000, row.stage) <= row.stage) return row.stage;
+  const next = row.stage + 1;
+  const waited = dayOf(now) - dayOf(row.last_notice_at ? new Date(row.last_notice_at).getTime() : since);
+  return waited >= GAP_AFTER_LAST_NOTICE[next] ? next : row.stage;
+}
+
+// The pause date to print in the notice for `stage`: day 10, or later when notices ran late.
+export function graceSuspendAt(badStatusSince: string, stage: number, now: number): Date {
+  let left = 0;
+  for (let s = stage + 1; s <= 4; s++) left += GAP_AFTER_LAST_NOTICE[s];
+  return new Date(Math.max(new Date(badStatusSince).getTime() + GRACE_DAYS.suspend * 86400000, now + left * 86400000));
+}
+
 // Notice copy. Plain and direct — this is a billing notice, not marketing content.
 //
 // `reason` distinguishes two different facts that both land a tenant in the same grace

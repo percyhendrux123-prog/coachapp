@@ -14,6 +14,7 @@ import { generatePlan, missingParq } from "./generate.ts";
 import { buildScreenRecord, SCREEN_KIND, screenProblems } from "./screen.ts";
 import { blockedBody, coachedHeldBody, needsClearanceBody, selfServeHealthOutcome } from "./healthOutcome.ts";
 import { insertDraft, publishSelfServe } from "../_shared/selfServeBuild.ts";
+import { addYes, byConnector, checkSavedForm, holdOwnYes, NOT_CHECKED, unchecked } from "../_shared/healthGuard.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -68,6 +69,16 @@ function missingRequiredAnswers(a: any): string[] {
   return missing;
 }
 
+// The plan for a form once the flags on it are known. No flags: the plan as it was. Throws when they can't be
+// read, or when the answers don't explain them, because then a person has to look.
+function planHeldBy(form: { answers: any; health_flags: unknown }, plan: ReturnType<typeof generatePlan>) {
+  if (!Array.isArray(form.health_flags)) throw new Error("unreadable health flags");
+  if (!form.health_flags.length) return plan;
+  const held = { ...generatePlan(form.answers), health_flags: form.health_flags };
+  if (!held.held) throw new Error("a kept yes did not hold the plan");
+  return held;
+}
+
 // Turn a resolved (intake, answers) into a plan + Pending draft. Tenant-scoped via the intake row.
 async function processSubmission(intake: any, answers: any): Promise<Response> {
   const missing = missingRequiredAnswers(answers);
@@ -92,11 +103,49 @@ async function processSubmission(intake: any, answers: any): Promise<Response> {
     }, 400);
   }
 
-  const plan = generatePlan(answers);
+  let plan = generatePlan(answers);
 
-  await admin.from("intake_forms").update({
-    answers, health_flags: plan.health_flags, status: "submitted", submitted_at: new Date().toISOString(),
-  }).eq("id", intake.id);
+  // An AI sent this form. It becomes the latest health screen, so whatever the screen on file says yes to is
+  // laid on it first and the form is handled as flagged below. If that can't be read, nothing is saved.
+  const fromAI = byConnector({ answers });
+  if (fromAI) {
+    try {
+      const { data, error } = await admin.from("intake_forms").select("answers, health_flags")
+        .eq("client_id", intake.client_id).eq("tenant_id", intake.tenant_id).eq("status", "submitted")
+        .order("submitted_at", { ascending: false, nullsFirst: false }).order("created_at", { ascending: false }).limit(1);
+      if (error) throw new Error(error.message);
+      if (data?.length) {
+        if (unchecked(data[0])) throw new Error("the form on file was never checked"); // it may cover a yes further down
+        const next = addYes({ answers, health_flags: plan.health_flags }, data[0]);
+        plan = planHeldBy(next, plan);
+        answers = next.answers;
+      }
+    } catch (e) {
+      console.error("intake-submit: could not read the health screen on file:", (e as Error).message);
+      return json({ error: "Nothing was saved: the health screen on file could not be checked. Answer the form yourself in the app." }, 503);
+    }
+  }
+
+  const { data: saved, error: saveErr } = await admin.from("intake_forms").update({
+    answers, health_flags: fromAI ? [...plan.health_flags, NOT_CHECKED] : plan.health_flags,
+    status: "submitted", submitted_at: new Date().toISOString(),
+  }).eq("id", intake.id).neq("status", "submitted").select("id");
+  if (saveErr) return json({ error: "Could not save right now. Your link still works. Try again in a minute." }, 503);
+  if (!saved?.length) return json({ error: "intake already submitted" }, 409); // someone submitted it a moment ago
+  if (plan.health_flags.length) await holdOwnYes(admin, intake);
+
+  // The client's own form can land while the one above is being saved. Look again before building anything.
+  // Until that has worked the saved form carries a blocking mark, so it never looks clear unchecked.
+  if (fromAI) {
+    try {
+      const now = await checkSavedForm(admin, intake);
+      plan = planHeldBy(now, plan);
+      answers = now.answers;
+    } catch (e) {
+      console.error("intake-submit: could not check the health screen underneath:", (e as Error).message);
+      return json({ error: "Your answers are saved, but the health screen on file could not be checked, so no plan was built. Open the app and answer the form again yourself." }, 500);
+    }
+  }
 
   // The tenant's mode rides on every outcome so the Intake page can pick the right words:
   // a self-serve buyer has no coach to "review personally".
@@ -213,6 +262,7 @@ async function processScreen(intake: any, raw: any): Promise<Response> {
   }).eq("id", intake.id).eq("status", "pending").select("id");
   if (updErr) return json({ error: "Could not save right now. Try again in a minute." }, 500);
   if (!upd?.length) return json({ error: "intake already submitted" }, 409);
+  await holdOwnYes(admin, intake);
 
   const template = rec.needs_review ? "intake_screen_review" : "intake_screen_complete";
   const { error: logErr } = await admin.from("notification_log").insert({

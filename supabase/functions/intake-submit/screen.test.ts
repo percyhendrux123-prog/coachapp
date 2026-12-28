@@ -57,3 +57,8 @@ Deno.test("earlier answers carry forward; fresh screen wins; stale meds note dro
   eq(r.answers.parq_chest_pain, false, "new answer wins"); eq("medications" in r.answers, false, "stale meds dropped");
   eq(r.needs_review, false, "clear");
 });
+
+Deno.test("the mark on a form an AI put in does not carry onto the client's own", () => {
+  const r = buildScreenRecord({ goal: "maintain", sent_by: "connector" }, { ...allNo, ...legal }, NOW);
+  eq([r.answers.goal, "sent_by" in r.answers], ["maintain", false], "goal carried, mark dropped");
+});

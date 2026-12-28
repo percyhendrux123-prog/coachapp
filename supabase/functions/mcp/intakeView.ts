@@ -184,6 +184,8 @@ export function validateIntakeAnswers(answers: Answers): string | null {
     const bad = (answers.injuries as unknown[]).map(String).filter((i) => !INJURIES.includes(i as never));
     if (bad.length) return `unknown injury value(s): ${bad.join(", ")}. Allowed: ${INJURIES.join(", ")}`;
   }
+  if ("sent_by" in answers) return "sent_by is set by the server";
+  if (answers.medications != null && typeof answers.medications !== "string") return "medications must be text";
   for (const key of PARQ_FIELDS) {
     if (key in answers && answers[key] != null && typeof answers[key] !== "boolean") {
       return `${key} must be true or false — omit it entirely if it was not asked, but never send a placeholder`;
