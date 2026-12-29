@@ -52,6 +52,10 @@ export function fakeDb(tables, { fail = () => undefined, users = {} } = {}) {
       delete() { op = "delete"; return q; },
       eq(k, v) { filters.push((r) => r[k] === v); return q; },
       neq(k, v) { filters.push((r) => r[k] !== v); return q; },
+      ilike(k, v) {
+        const re = new RegExp("^" + v.replace(/\\?[\s\S]/g, (c) => c === "%" ? "[^]*" : c === "_" ? "[^]" : c.at(-1).replace(/[^\w\s]/, "\\$&")) + "$", "i");
+        filters.push((r) => r[k] != null && re.test(r[k])); return q;
+      },
       is(k, v) { filters.push((r) => (r[k] ?? null) === v); return q; },
       not(k, _op, v) { filters.push((r) => (r[k] ?? null) !== v); return q; },
       in(k, vs) { filters.push((r) => vs.includes(r[k])); return q; },
