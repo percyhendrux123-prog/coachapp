@@ -227,6 +227,11 @@ as a coach, a client and a stranger and tries to reach other people's rows and f
 - **Paying again before the pause.** A coach who buys a new hosting subscription while the late-payment
   notices are still running is told the app is live, but the new subscription is attached only after the
   account pauses and they open the same confirmation link again.
+- **A client of two coaches on one install.** Neither coach can read them a sign-in code; the emailed
+  code works, once SETUP.md steps 27, 22 and 23 are done (your email sender, the code in the emails).
+- **A login tied to a coach's code.** When the client leaves that coach's record the login is deleted,
+  and any challenge they joined in another workspace goes with it. A request that is refused at the very
+  last check can also leave the login tied, though no code was shown.
 - **Refunds.** A license checkout that was paid and later refunded still reads as paid. Access ends
   when its subscription does, so cancel the subscription when you refund.
 - **Files already named by older rows.** The file-path rule applies to rows written after

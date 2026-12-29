@@ -148,6 +148,10 @@ the client gets no code. Tap **Read sign-in code** on the client instead and rea
 on the phone. They type it in the **Email code** box, or open your site's sign-in page, type their
 email, tap **I already have a code** and type it there.
 
+If the app says a code can't be given for this email, the client has to use the code from their email,
+so do SETUP.md steps 27, 22 and 23 first. If you later delete a client you gave a code to, their login is
+deleted too. To come back, they need to be added again and sign in fresh.
+
 <img src="docs/first-hour/10-read-sign-in-code.png" width="300" alt="Coach view: Read sign-in code shows a six-digit code and the line They enter their email, tap I already have a code, type this">
 
 ## 7. What the client sees

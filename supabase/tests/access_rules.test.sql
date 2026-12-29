@@ -107,6 +107,53 @@ select pg_temp.try(114,'coachA',:A,'read own roster messages','select * from mes
 select pg_temp.try(116,'coachA',:A,'add own client','insert into clients(tenant_id,display_name,email) values (''a1111111-1111-4111-8111-111111111111'',''new'',''n@example.invalid'')');
 select pg_temp.try(117,'coachA',:A,'take a login off own client','update clients set client_user_id=null where id=''a2222222-1111-4111-8111-111111111111''');
 
+-- A sign-in code read out by coach B (client-signin-code). The rows below are what that function
+-- leaves behind; from then on "her" login is in someone else's hands.
+-- V1: already coach A's invited client. V2: coach B goes first, coach A adds her later.
+insert into auth.users(id,email) values ('00000000-0000-4000-8000-0000000000d1','v1@example.invalid'),('00000000-0000-4000-8000-0000000000d2','v2@example.invalid'),('00000000-0000-4000-8000-0000000000d3','plain@example.invalid');
+insert into clients(id,tenant_id,display_name,email,status,invite_token) values ('a5555551-1111-4111-8111-111111111111','a1111111-1111-4111-8111-111111111111','V1','v1@example.invalid','invited','invite-token-of-coach-a-v1');
+insert into clients(id,tenant_id,display_name,email,client_user_id,status) values
+ ('b5555551-1111-4111-8111-111111111111','b1111111-1111-4111-8111-111111111111','V1','v1@example.invalid','00000000-0000-4000-8000-0000000000d1','active'),
+ ('b5555552-1111-4111-8111-111111111111','b1111111-1111-4111-8111-111111111111','V2','v2@example.invalid','00000000-0000-4000-8000-0000000000d2','active'),
+ ('b5555553-1111-4111-8111-111111111111','b1111111-1111-4111-8111-111111111111','P','plain@example.invalid','00000000-0000-4000-8000-0000000000d3','active'),
+ ('b5555554-1111-4111-8111-111111111111','b1111111-1111-4111-8111-111111111111','Coach A','coacha@example.invalid','00000000-0000-4000-8000-0000000000a1','active');
+insert into profiles(user_id,role,tenant_id) select ('00000000-0000-4000-8000-0000000000d'||n)::uuid,'client','b1111111-1111-4111-8111-111111111111' from generate_series(1,3) n;
+-- on a database without the list, the attacks below go through and the test says so
+do $$ begin if to_regclass('public.coach_code_logins') is not null then
+  insert into coach_code_logins(user_id,client_id) values ('00000000-0000-4000-8000-0000000000d1','b5555551-1111-4111-8111-111111111111'),('00000000-0000-4000-8000-0000000000d2','b5555552-1111-4111-8111-111111111111'),
+   ('00000000-0000-4000-8000-0000000000a1','b5555554-1111-4111-8111-111111111111'),
+   ('00000000-0000-4000-8000-0000000000d3','a5555551-1111-4111-8111-111111111111'); -- noted for a record she never got on
+end if; end $$;
+update auth.users set email_confirmed_at=now() where email in ('v1@example.invalid','v2@example.invalid','plain@example.invalid');
+insert into clients(id,tenant_id,display_name,email,status) values ('a5555552-1111-4111-8111-111111111111','a1111111-1111-4111-8111-111111111111','V2','v2@example.invalid','invited');
+insert into intake_forms(tenant_id,client_id,token,status,answers) select tenant_id,id,'t-'||id,'submitted','{"parq":"PRIVATE"}' from clients where id::text like 'a555555%';
+\set B '''00000000-0000-4000-8000-0000000000b1'''
+\set D2 '''00000000-0000-4000-8000-0000000000d2'''
+\set as1 'select set_config(''request.jwt.claims'',''{"sub":"00000000-0000-4000-8000-0000000000d1","role":"authenticated"}'',true);'
+\set as2 'select set_config(''request.jwt.claims'',''{"sub":"00000000-0000-4000-8000-0000000000d2","role":"authenticated"}'',true);'
+\set del1 'delete from clients where id=''b5555551-1111-4111-8111-111111111111'';'
+\set del2 'delete from clients where id=''b5555552-1111-4111-8111-111111111111'';'
+\set off1 'update clients set client_user_id=null, email=null where id=''b5555551-1111-4111-8111-111111111111'';'
+\set recs 'select * from clients where id::text like ''a555555%'';'
+\set forms 'select * from intake_forms where client_id::text like ''a555555%'';'
+select pg_temp.try(49,'coachB',:B,'coach code, her record in A came first', :'del1' || :'as1' || 'select claim_my_client();' || :'recs');
+select pg_temp.try(50,'coachB',:B,'coach code, coach A added her later', :'del2' || :'as2' || 'select claim_my_client();' || :'recs');
+select pg_temp.try(51,'coachB',:B,'same, reading her health form', :'del2' || :'as2' || 'select claim_my_client();' || :'forms');
+select pg_temp.try(52,'coachB',:B,'same, taking the login off instead', :'off1' || :'as1' || 'select claim_my_client();' || :'recs');
+select pg_temp.try(53,'coachB',:B,'same, with an invite link of coach A', :'del1' || :'as1' || 'select claim_client_invite(''invite-token-of-coach-a-v1'');' || :'recs');
+select pg_temp.try(54,'coachB',:B,'the login outlives the record', :'del1' || 'reset role; select 1 from auth.users where id=''00000000-0000-4000-8000-0000000000d1''');
+select pg_temp.try(55,'coachB',:B,'put a login on the code list','select list_coach_code_login(''00000000-0000-4000-8000-0000000000d3'',''b5555553-1111-4111-8111-111111111111'')');
+-- listing a login (the server's own call): refused when it has anything in another workspace
+select pg_temp.try(56,'server',null,'list a login whose email is on a record in A','reset role; select 1 where list_coach_code_login(''00000000-0000-4000-8000-0000000000d1'',''b5555551-1111-4111-8111-111111111111'')');
+select pg_temp.try(57,'server',null,'list a login in a challenge in A','reset role; insert into challenge_runs(tenant_id,challenge_id,participant_user_id) values (''a1111111-1111-4111-8111-111111111111'',''c1111111-1111-4111-8111-111111111111'',''00000000-0000-4000-8000-0000000000d3''); select 1 where list_coach_code_login(''00000000-0000-4000-8000-0000000000d3'',''b5555553-1111-4111-8111-111111111111'')');
+select pg_temp.try(58,'server',null,'list a login with a profile in A','reset role; update profiles set tenant_id=''a1111111-1111-4111-8111-111111111111'' where user_id=''00000000-0000-4000-8000-0000000000d3''; select 1 where list_coach_code_login(''00000000-0000-4000-8000-0000000000d3'',''b5555553-1111-4111-8111-111111111111'')');
+select pg_temp.try(59,'server',null,'list a login that is a coach','reset role; select 1 where list_coach_code_login(''00000000-0000-4000-8000-0000000000a1'',''b5555554-1111-4111-8111-111111111111'')');
+select pg_temp.try(122,'server',null,'list a login that is only here','reset role; select 1 where list_coach_code_login(''00000000-0000-4000-8000-0000000000d3'',''b5555553-1111-4111-8111-111111111111'')');
+select pg_temp.try(118,'clientV2',:D2,'use the app after a coach code','select * from clients where id=''b5555552-1111-4111-8111-111111111111''');
+select pg_temp.try(119,'coachB',:B,'remove a client who never had a code: login kept','delete from clients where id=''b5555553-1111-4111-8111-111111111111''; reset role; select 1 from auth.users where id=''00000000-0000-4000-8000-0000000000d3'' and not exists (select 1 from clients where id=''b5555553-1111-4111-8111-111111111111'')');
+select pg_temp.try(120,'coachB',:B,'remove a record holding a coach login: login kept','delete from clients where id=''b5555554-1111-4111-8111-111111111111''; reset role; select 1 from auth.users where id=''00000000-0000-4000-8000-0000000000a1'' and not exists (select 1 from clients where id=''b5555554-1111-4111-8111-111111111111'')');
+select pg_temp.try(121,'coachB',:B,'later she signs in by email and joins coach A', :'del2' || 'reset role; delete from auth.users where email=''v2@example.invalid''; insert into auth.users(id,email,email_confirmed_at) values (''00000000-0000-4000-8000-0000000000e2'',''v2@example.invalid'',now()); set local role authenticated; select set_config(''request.jwt.claims'',''{"sub":"00000000-0000-4000-8000-0000000000e2","role":"authenticated"}'',true); select claim_my_client();' || :'forms');
+
 -- each check above rolls itself back, so repeat the push save (it sends sms: true) for real;
 -- the stored text setting must still be off
 select set_config('request.jwt.claims','{"sub":"00000000-0000-4000-8000-0000000000a2","role":"authenticated"}',true);
@@ -123,6 +170,6 @@ do $$ declare bad text; begin
   -- a refusal for the wrong reason (a missing table, a clash of keys) proves nothing; 21 is meant to be refused by column rights
   select string_agg(n||' '||r, '; ' order by n) into bad from res where n < 100 and not (n = 21 and r like '%for table tenants') and r ~* 'does not exist|foreign key|duplicate key|null value|syntax|invalid input|permission denied for (table|schema)';
   if bad is not null then raise exception 'TEST FAILED: refused for the wrong reason: %', bad; end if;
-  if (select count(*) from res) <> 66 then raise exception 'TEST FAILED: expected 66 checks, ran %', (select count(*) from res); end if;
+  if (select count(*) from res) <> 82 then raise exception 'TEST FAILED: expected 82 checks, ran %', (select count(*) from res); end if;
 end $$;
 rollback;
