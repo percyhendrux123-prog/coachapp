@@ -1096,8 +1096,10 @@ const COACH_TOOLS: Tool[] = [
     inputSchema: obj({ client_id: S.id, limit: S.limit }, ["client_id"]),
     run: async (ctx, a) => {
       await ownedClient(ctx, a.client_id);
-      return (await sel(ctx, "messages", F.message).eq("client_id", a.client_id)
-        .order("sent_at", { ascending: true }).limit(a?.limit ?? 50)).data ?? [];
+      // Read the newest window, then return it oldest first: a limit must never hide the latest message.
+      const rows = await must<unknown[]>(sel(ctx, "messages", F.message).eq("client_id", a.client_id)
+        .order("sent_at", { ascending: false }).order("id", { ascending: false }).limit(a?.limit ?? 50), "messages");
+      return [...rows].reverse();
     },
   },
   {
@@ -3658,8 +3660,11 @@ const CLIENT_TOOLS: Tool[] = [
     name: "my_messages",
     description: "The client's message thread with their coach, oldest first.",
     inputSchema: obj({ limit: S.limit }),
-    run: async (ctx, a) => (await sel(ctx, "messages", F.message)
-      .order("sent_at", { ascending: true }).limit(a?.limit ?? 50)).data ?? [],
+    run: async (ctx, a) => {
+      const rows = await must<unknown[]>(sel(ctx, "messages", F.message)
+        .order("sent_at", { ascending: false }).order("id", { ascending: false }).limit(a?.limit ?? 50), "messages");
+      return [...rows].reverse();
+    },
   },
   {
     name: "my_schedule",

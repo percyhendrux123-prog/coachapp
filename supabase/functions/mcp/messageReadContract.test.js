@@ -105,3 +105,12 @@ test("authenticate() carries the connector token creator as reader identity", ()
 test("mark_thread_read audits only the client_id uuid", () => {
   assert.match(safetySource, /mark_thread_read:\s*\{\s*client_id:\s*"uuid"\s*\}/, "AUDIT_RULES must log client_id only for mark_thread_read");
 });
+
+// ---- Newest window ----
+
+for (const name of ["list_messages", "my_messages"]) test(`${name} reads the newest messages, so a limit never hides the latest one`, () => {
+  const block = toolBlock(mcpSource, name);
+  assert.match(block, /\.order\("sent_at", \{ ascending: false \}\)/);
+  assert.doesNotMatch(block, /ascending: true/);
+  assert.match(block, /\.reverse\(\)/, "returned oldest first, as the description says");
+});

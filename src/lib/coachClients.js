@@ -302,10 +302,13 @@ export async function getClientMessages(clientId) {
     .from("messages")
     .select("id, sender_role, body, sent_at")
     .eq("client_id", clientId)
-    .order("sent_at", { ascending: true })
-    .limit(100);
+    // Newest first, then turned around for the screen. Oldest first with a limit
+    // hid the newest messages once a thread passed the limit.
+    .order("sent_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(500);
   if (error) throw error;
-  return data ?? [];
+  return [...(data ?? [])].reverse();
 }
 
 // Sending a reply is a PURE APPEND. It must never acknowledge unread inbound
